@@ -1,0 +1,123 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-inventory}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-inventory}
+      POSTGRES_DB: ${POSTGRES_DB:-inventory}
+    command: ["postgres", "-c", "max_connections=200"]
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./app/db/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-inventory} -d ${POSTGRES_DB:-inventory}"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+
+  app-1:
+    build: .
+    image: inventory-engine-app:latest
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--backlog", "8192"]
+    environment:
+      REPLICA_ID: app-1
+      DATABASE_URL: postgresql://${POSTGRES_USER:-inventory}:${POSTGRES_PASSWORD:-inventory}@postgres:5432/${POSTGRES_DB:-inventory}
+      DB_POOL_MIN_SIZE: "2"
+      DB_POOL_MAX_SIZE: "15"
+      DB_POOL_TIMEOUT_S: "30.0"
+      DB_HEALTH_POOL_MAX_SIZE: "2"
+      DB_HEALTH_POOL_TIMEOUT_S: "2.0"
+      DB_LOCK_TIMEOUT_MS: "2000"
+      DB_STATEMENT_TIMEOUT_MS: "5000"
+      DB_IDLE_IN_TX_TIMEOUT_MS: "5000"
+      LOG_LEVEL: INFO
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+
+  app-2:
+    image: inventory-engine-app:latest
+    pull_policy: never
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--backlog", "8192"]
+    environment:
+      REPLICA_ID: app-2
+      DATABASE_URL: postgresql://${POSTGRES_USER:-inventory}:${POSTGRES_PASSWORD:-inventory}@postgres:5432/${POSTGRES_DB:-inventory}
+      DB_POOL_MIN_SIZE: "2"
+      DB_POOL_MAX_SIZE: "15"
+      DB_POOL_TIMEOUT_S: "30.0"
+      DB_HEALTH_POOL_MAX_SIZE: "2"
+      DB_HEALTH_POOL_TIMEOUT_S: "2.0"
+      DB_LOCK_TIMEOUT_MS: "2000"
+      DB_STATEMENT_TIMEOUT_MS: "5000"
+      DB_IDLE_IN_TX_TIMEOUT_MS: "5000"
+      LOG_LEVEL: INFO
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+
+  haproxy:
+    image: haproxy:3.0-alpine
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./infra/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    depends_on:
+      app-1:
+        condition: service_healthy
+      app-2:
+        condition: service_healthy
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+
+  tests:
+    image: inventory-engine-app:latest
+    pull_policy: never
+    profiles: ["tests"]
+    command: ["pytest", "-v", "tests"]
+    environment:
+      REPLICA_ID: test-runner
+      DATABASE_URL: postgresql://${POSTGRES_USER:-inventory}:${POSTGRES_PASSWORD:-inventory}@postgres:5432/${POSTGRES_DB:-inventory}
+      APP_URL: http://haproxy:8080
+      APP_1_URL: http://app-1:8000
+      APP_2_URL: http://app-2:8000
+      DB_POOL_MIN_SIZE: "1"
+      DB_POOL_MAX_SIZE: "5"
+      DB_POOL_TIMEOUT_S: "30.0"
+      DB_HEALTH_POOL_MAX_SIZE: "2"
+      DB_HEALTH_POOL_TIMEOUT_S: "2.0"
+      DB_LOCK_TIMEOUT_MS: "2000"
+      DB_STATEMENT_TIMEOUT_MS: "5000"
+      DB_IDLE_IN_TX_TIMEOUT_MS: "5000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      haproxy:
+        condition: service_started
+
+volumes:
+  pgdata:
