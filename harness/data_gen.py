@@ -100,16 +100,17 @@ def seed_database(
                 raise RuntimeError(
                     "inventory_balances is not empty; refusing to overwrite live stock"
                 )
-            conn.executemany(
-                "INSERT INTO sku_prices (sku_id, price_cents) VALUES (%s, %s)",
-                [(sku["sku_id"], sku["price_cents"]) for sku in skus],
-            )
-            conn.executemany(
-                "INSERT INTO inventory_balances "
-                "(sku_id, node_id, physical_initial, safety_stock, available) "
-                "VALUES (%s, %s, %s, %s, %s)",
-                inventory,
-            )
+            with conn.cursor() as cursor:
+                cursor.executemany(
+                    "INSERT INTO sku_prices (sku_id, price_cents) VALUES (%s, %s)",
+                    [(sku["sku_id"], sku["price_cents"]) for sku in skus],
+                )
+                cursor.executemany(
+                    "INSERT INTO inventory_balances "
+                    "(sku_id, node_id, physical_initial, safety_stock, available) "
+                    "VALUES (%s, %s, %s, %s, %s)",
+                    inventory,
+                )
 
 
 def main() -> int:
