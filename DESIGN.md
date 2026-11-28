@@ -25,7 +25,7 @@ Online orders must not consume safety stock.
 - `initial_sellable = GREATEST(0, physical_initial - safety_stock)`.
 - Quantities are whole units, and each inventory row represents one SKU at one node.
 - A reservation holds stock at actual fulfilment nodes for five minutes. A line can be split across nodes if the allocation plan requires it.
-- Customer location is optional. When it is missing, I will use a documented fallback for distance calculation rather than making up a location.
+- Customer location is optional. If the customer location or required node coordinates are missing, the allocator assigns an equal distance of 0 metres to all candidate nodes, so distance does not influence the allocation tie-break.
 - The mock payment provider supports an idempotency key, status lookup and voiding. I will use `pay:{order_id}` as the provider key.
 - If payment times out, I will keep the stock reserved until I know whether the payment went through or the provider confirms the payment key has been voided.
 - PostgreSQL is the shared source of truth. I will not depend on application memory for inventory, idempotency or recovery state.
@@ -72,6 +72,7 @@ flowchart TB
     API2 --> Pay
     Recon1 --> Pay
     Recon2 --> Pay
+    Pay -- "mock_payment.charges" --> DB
     Harness --> LB
     Harness --> DB
     Harness --> Pay
@@ -82,9 +83,9 @@ The main components are:
 - **HAProxy:** Sends requests to either FastAPI replica.
 - **FastAPI:** Handles reservations, checkout, idempotency and read APIs.
 - **Allocation function:** A pure function. It takes the cart, stock at each node and distances, and returns an allocation plan and trace. It does not query the database itself.
-- **PostgreSQL:** Stores inventory, reservation holds, orders, allocations, payments, idempotency responses and saga state.
-- **Expiry sweeper:** Runs on both replicas and releases expired `ACTIVE` reservations using batches with `FOR UPDATE SKIP LOCKED`.
-- **Payment reconciler:** Runs on both replicas and resumes checkout sagas that are due for retry or have an expired lease.
+- **PostgreSQL:** Stores inventory, reservation holds, orders, allocations, payments, idempotency responses, saga state and the mock payment ledger (`mock_payment.charges`).
+- **Expiry sweeper:** Runs on both replicas and releases expired `ACTIVE` reservations using batches with `FOR NO KEY UPDATE SKIP LOCKED`.
+- **Payment reconciler:** Runs on both replicas and resumes checkout sagas that are due for retry or have an expired lease using `FOR NO KEY UPDATE SKIP LOCKED`.
 - **Harness:** Separate from the application. It contains the mock payment provider, test data generator, load runner, greedy baseline, chaos killer and invariant checker. The harness will not import application code.
 
 ## 4. Data model
@@ -93,6 +94,8 @@ I plan to use these main tables:
 
 | Table | What I use it for |
 |---|---|
+| `sku_prices` | Unit price in cents for each SKU. |
+| `fulfillment_nodes` | Fulfilment node coordinates (`latitude`, `longitude`) for distance calculation. |
 | `inventory_balances` | One row per `(sku_id, node_id)`, with physical quantity, safety stock, initial sellable quantity, available, reserved and sold counts. |
 | `reservations` | Reservation details, customer, expiry and status. |
 | `reservation_holds` | The actual quantity held for each reservation, SKU and node. |
@@ -102,6 +105,7 @@ I plan to use these main tables:
 | `sagas` | Checkout progress, lease owner, lease expiry, lease version, retry time and attempt count. |
 | `idempotency_keys` | Request hash, status, resource ID, response code and the exact response body. |
 | `allocation_explanations` | The allocation result and its explanation, including whether the original holds had to be retained. |
+| `mock_payment.charges` | Persistent mock payment provider ledger and void tombstones stored in PostgreSQL. |
 
 I will use primary keys, foreign keys, unique constraints and CHECK constraints wherever they help enforce these relationships. In particular, inventory counts must be non-negative and the database must enforce:
 
@@ -109,18 +113,20 @@ I will use primary keys, foreign keys, unique constraints and CHECK constraints 
 sold + reserved + available = initial_sellable
 ```
 
-Every reserved unit must also be backed by a row in `reservation_holds`.
+Every reserved unit is backed by a row in `reservation_holds` (with a foreign key to `inventory_balances` and positive quantity checks). Cross-table sum equality (`inventory_balances.reserved = SUM(reservation_holds.quantity)`) is maintained by application transactions rather than a cross-table database `CHECK` constraint, and is verified by the invariant checker.
 
 ## 5. Inventory consistency and locking
 
 I will use PostgreSQL `READ COMMITTED` isolation with short transactions. I will not keep a transaction or database connection open while waiting for the payment provider's HTTP response.
 
-To avoid deadlocks, every transaction that touches these records must follow the same lock order:
+To avoid deadlocks, inventory-mutating and checkout-related transactions (reservations, checkout, finalization, compensation, expiry sweeper and reconciler) acquire locks in the same order:
 
 1. `idempotency_keys`
 2. `reservations`
-3. `orders` and `sagas`
+3. `orders`, `payments` and `sagas`
 4. `inventory_balances`, sorted by `(sku_id, node_id)`
+
+Read-only endpoints and mock-payment provider transactions do not follow this lock order.
 
 I will explicitly select inventory rows in sorted order using `SELECT ... FOR NO KEY UPDATE` before updating them. I will not depend on the order of rows in an `UPDATE ... FROM`.
 
@@ -170,7 +176,7 @@ The order states will be `PENDING`, `PAYMENT_UNKNOWN`, `CONFIRMED`, `PAYMENT_DEC
 
 Reservation states will be `ACTIVE`, `CHECKOUT_LOCKED`, `CONFIRMED`, `RELEASED` and `EXPIRED`. The expiry sweeper only processes `ACTIVE` reservations. Checkout changes the reservation to `CHECKOUT_LOCKED`, so the sweeper cannot release it while checkout is in progress.
 
-The saga lease will be 10 seconds, and the payment HTTP timeout will be 3 seconds. A worker claims a saga using `FOR UPDATE SKIP LOCKED`. Every claim increments `lease_version`; every later write by that worker checks the version. If the version no longer matches, the worker must not update the saga. This prevents an old worker from overwriting the work of a newer one.
+The saga lease will be 10 seconds, and the payment HTTP timeout will be 3 seconds. A worker claims a saga using `FOR NO KEY UPDATE SKIP LOCKED`. Every claim increments `lease_version`; every later write by that worker checks the version. If the version no longer matches, the worker must not update the saga. This prevents an old worker from overwriting the work of a newer one.
 
 I will handle payment results as follows:
 
@@ -182,7 +188,7 @@ I will handle payment results as follows:
 - **Provider says `NOT_FOUND`:** Void the provider key before releasing stock. The void must create a tombstone so a late charge using that key is rejected. If the provider says it was already charged, continue checkout instead.
 - **Provider unavailable:** Keep the holds and retry with backoff, capped at 15 seconds. I will not release stock just because a timeout or deadline passed.
 
-The reconciler checks `UNKNOWN` sagas and `CHARGING` sagas whose lease has expired. It queries the provider and either continues checkout or releases the stock after a definitive not-charged result.
+The reconciler checks `PAYMENT_UNKNOWN` sagas, expired `CHARGING` sagas and expired `PAYMENT_SUCCEEDED` sagas. It queries the provider and either continues checkout (including finalizing allocation for `PAYMENT_SUCCEEDED`) or releases the stock after a definitive not-charged result.
 
 If a replica crashes, an uncommitted PostgreSQL transaction is rolled back. The other replica can claim the saga after its lease expires and continue from the saved state. The provider key stays the same, so retrying the charge does not create a second payment.
 
@@ -219,7 +225,7 @@ For the local deployment, I will use the settings from the project requirements:
 
 - HAProxy `maxconn` of at least 10,000, server timeout of 60 seconds, retries for connection failure or empty response, and redispatch.
 - The HAProxy health check must not wait for a connection from the normal request pool.
-- Each replica has a request pool maximum of 15 connections and a 30-second pool-acquire timeout.
+- Each replica has a request pool (`request_pool`) maximum of 15 connections and a 30-second pool-acquire timeout, plus a dedicated 2-connection `health_pool` (2-second timeout) for `/healthz`. Both pools configure `AsyncConnectionPool.check_connection` so stale connections are discarded and replaced after a PostgreSQL restart.
 - The sweeper and reconciler use dedicated database connections.
 - HTTPX has `max_connections=1000`.
 - Uvicorn uses a backlog of 8192.
@@ -240,10 +246,10 @@ I will use the separate invariant checker to verify:
 
 I will test the worked examples in the project requirements, including expiry without an API call, two replicas competing for the last unit, payment decline, payment timeout, the one-shipment allocation example, safety stock, idempotent checkout and a replica crash after payment succeeds.
 
-The full acceptance run is 5,000 concurrent checkouts across 50 SKUs with about 1,200 sellable units. I will also replay 500 random idempotency keys and check that they do not create new orders. After killing one replica during the run, the system should drain within six minutes with no reserved stock left and all invariants holding. Finally, I will compare the split-shipment rate with the printed greedy baseline; it must be strictly lower.
+The full acceptance run is 5,000 configured concurrent client checkouts across 50 SKUs with about 1,200 sellable units. I will also replay 500 random idempotency keys and check that they do not create new orders. After killing one replica during the run, the system should drain within six minutes with no reserved stock left and all invariants holding (assuming the payment provider is reachable; during a prolonged provider outage, holds are retained until payment is resolved or voiding is confirmed). Finally, I will compare the split-shipment rate with the printed greedy baseline; it must be strictly lower.
 
 ## 11. Trade-offs and things I am not building
 
 I am not adding Redis, Kafka, PgBouncer, hot-SKU sharded counters, a reservation delete endpoint, authentication or refunds. PostgreSQL already gives me the shared transactional state and row locking needed for this assignment. Adding a broker or cache would add more moving parts without solving the main inventory correctness problem.
 
-There are still trade-offs. A single PostgreSQL primary is a point of failure, popular SKUs can cause row-lock contention, and stock can remain held while the payment provider is unavailable. The allocator is also bounded, so when its search cap is reached it returns its best valid plan so far rather than claiming that the plan is always globally optimal. I am accepting these limits and focusing on making inventory, payment and recovery behaviour correct and testable.
+There are still trade-offs and validation limits. A single PostgreSQL primary is a point of failure, popular SKUs can cause row-lock contention, and stock can remain held while the payment provider is unavailable. The allocator is also bounded, so when its search cap is reached it returns its best valid plan so far rather than claiming that the plan is always globally optimal. Validation runs on a single Docker host rather than across multiple hosts or regions; the load harness specifies configured client concurrency (`5,000`) rather than measuring peak simultaneous server-side active requests, and server-side lock-wait and connection-pool-wait profiling has not been performed. I am accepting these limits and focusing on making inventory, payment and recovery behaviour correct and testable.
