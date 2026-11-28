@@ -245,6 +245,19 @@ def create_app(database_url: str | None = None) -> FastAPI:
                         schedule_late_charge = False
                     charge = _charge_from_row(row)
 
+                if charge.status == "VOID" and charge.amount_cents == 0:
+                    await conn.execute(
+                        "UPDATE mock_payment.charges SET amount_cents = %s "
+                        "WHERE provider_key = %s AND status = 'VOID' AND amount_cents = 0",
+                        (body.amount_cents, idempotency_key),
+                    )
+                    charge = Charge(
+                        amount_cents=body.amount_cents,
+                        status=charge.status,
+                        response_code=charge.response_code,
+                        response_body=charge.response_body,
+                    )
+
                 if charge.amount_cents != body.amount_cents:
                     raise HTTPException(
                         status_code=422,

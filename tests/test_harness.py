@@ -229,6 +229,38 @@ async def test_void_tombstone_survives_provider_app_restart() -> None:
 
 
 @pytest.mark.asyncio
+async def test_void_tombstone_for_unseen_key_returns_void_for_late_charge() -> None:
+    key = f"pay:{uuid.uuid4()}"
+    try:
+        async with _payment_client() as (_, client):
+            await client.post("/admin/config", json={"mode": "success"})
+            void = await client.post(f"/charges/{key}/void")
+            assert void.status_code == 200
+            assert void.json()["status"] == "VOID"
+
+            late_charge = await client.post(
+                "/charges",
+                headers={"Idempotency-Key": key},
+                json={"amount_cents": 1234},
+            )
+            mismatch = await client.post(
+                "/charges",
+                headers={"Idempotency-Key": key},
+                json={"amount_cents": 1235},
+            )
+            status = await client.get(f"/charges/{key}")
+            ledger = await client.get("/admin/ledger")
+
+        assert late_charge.status_code == 200
+        assert late_charge.json() == {"key": key, "status": "VOID"}
+        assert mismatch.status_code == 422
+        assert status.json()["status"] == "VOID"
+        assert all(charge["key"] != key for charge in ledger.json()["charges"])
+    finally:
+        await _delete_provider_key(key)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("mode", "expected_code", "expected_status", "expected_ledger_count"),
     [
