@@ -1,3 +1,4 @@
+import json
 import itertools
 import random
 import time
@@ -53,6 +54,19 @@ def test_worked_example_5_prefers_one_farther_shipment() -> None:
         ("C", "W2", 1),
     }
     assert _objective(result) == (1, 40_000)
+    trace = json.loads(result.trace_json)
+    assert trace["solver_status"] == "OPTIMAL"
+    assert trace["candidate_count"] == 3
+    assert trace["search_expansions"] > 0
+    assert trace["solve_time_ms"] >= 0
+    assert trace["greedy_shipments"] == 1
+    assert trace["chosen_shipments"] == 1
+    nearer = {node["node_id"]: node["reason"] for node in trace["nearer_rejections"]}
+    assert set(nearer) == {"S7", "W1"}
+    assert all(
+        reason == "cannot_cover_full_cart; extra_shipments_lose_to_one_shipment"
+        for reason in nearer.values()
+    )
 
 
 def test_worked_example_6_does_not_consume_safety_stock() -> None:
@@ -66,6 +80,18 @@ def test_worked_example_6_does_not_consume_safety_stock() -> None:
     assert result.plan is not None
     assert len(result.plan) == 1
     assert (result.plan[0].node_id, result.plan[0].quantity) == ("W1", 2)
+    trace = json.loads(result.trace_json)
+    assert trace["solver_status"] == "OPTIMAL"
+    assert trace["candidate_count"] == 2
+    assert trace["greedy_shipments"] == 1
+    assert trace["chosen_shipments"] == 1
+    assert trace["nearer_rejections"] == [
+        {
+            "node_id": "S7",
+            "distance_m": 5_000,
+            "reason": "cannot_cover_full_cart; extra_shipments_lose_to_one_shipment",
+        }
+    ]
 
 
 def test_greedy_max_cover_trap_finds_two_shipments() -> None:

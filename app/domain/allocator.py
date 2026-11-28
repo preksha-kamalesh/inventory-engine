@@ -30,6 +30,7 @@ class NodeDecision:
     node_id: str
     chosen: bool
     reason: str
+    distance_m: int
 
 
 @dataclass(frozen=True)
@@ -40,21 +41,40 @@ class AllocationResult:
     total_distance_m: int
     search_expansions: int
     search_capped: bool
+    candidate_count: int
+    greedy_shipments: int | None
+    solve_time_ms: float
+    nearer_rejections: tuple[dict[str, int | str], ...]
+
+    @property
+    def solver_status(self) -> str:
+        if self.plan is None:
+            return "INFEASIBLE"
+        return "SEARCH_CAPPED" if self.search_capped else "OPTIMAL"
 
     @property
     def trace_json(self) -> str:
         return json.dumps(
             {
+                "solver_status": self.solver_status,
+                "candidate_count": self.candidate_count,
                 "search_expansions": self.search_expansions,
                 "search_capped": self.search_capped,
-                "nodes": [
+                "solve_time_ms": round(self.solve_time_ms, 3),
+                "greedy_shipments": self.greedy_shipments,
+                "chosen_shipments": self.shipments,
+                "fallback_to_existing_holds": False,
+                "reallocation": "optimized",
+                "candidates": [
                     {
                         "node_id": decision.node_id,
+                        "distance_m": decision.distance_m,
                         "chosen": decision.chosen,
                         "reason": decision.reason,
                     }
                     for decision in self.trace
                 ],
+                "nearer_rejections": list(self.nearer_rejections),
             },
             separators=(",", ":"),
             sort_keys=True,
@@ -293,6 +313,57 @@ def _total_distance(
     return sum(distances[node_id] for node_id in selected)
 
 
+def _nearer_rejections(
+    demand: tuple[int, ...],
+    candidates: Sequence[_Candidate],
+    selected_ids: set[str],
+    reasons: Mapping[str, str],
+    shipments: int,
+    search_capped: bool,
+) -> tuple[dict[str, int | str], ...]:
+    selected_distances = [
+        candidate.distance_m
+        for candidate in candidates
+        if candidate.node_id in selected_ids
+    ]
+    if not selected_distances:
+        return ()
+
+    furthest_chosen_distance = max(selected_distances)
+    decisions = []
+    for candidate in sorted(candidates, key=lambda node: node.node_id):
+        if (
+            candidate.node_id in selected_ids
+            or candidate.distance_m >= furthest_chosen_distance
+        ):
+            continue
+
+        reason = reasons.get(candidate.node_id)
+        if reason is None:
+            covers_cart = all(
+                supplied >= needed
+                for supplied, needed in zip(candidate.supply, demand)
+            )
+            if shipments == 1 and not covers_cart:
+                reason = (
+                    "cannot_cover_full_cart; "
+                    "extra_shipments_lose_to_one_shipment"
+                )
+            elif search_capped:
+                reason = "search_capped_before_node_was_in_incumbent"
+            else:
+                reason = "not_in_lexicographic_optimum"
+
+        decisions.append(
+            {
+                "node_id": candidate.node_id,
+                "distance_m": candidate.distance_m,
+                "reason": reason,
+            }
+        )
+    return tuple(decisions)
+
+
 def _is_better(
     selected: Sequence[str],
     distance_m: int,
@@ -332,20 +403,53 @@ def allocate(
     )
     if any(total_supply[index] < demand_vector[index] for index in range(len(sku_ids))):
         trace = tuple(
-            NodeDecision(node.node_id, False, rejected.get(node.node_id, "insufficient_total_stock"))
+            NodeDecision(
+                node.node_id,
+                False,
+                rejected.get(node.node_id, "insufficient_total_stock"),
+                node.distance_m,
+            )
             for node in sorted(raw_candidates, key=lambda item: item.node_id)
         )
-        return AllocationResult(None, trace, 0, 0, 0, False)
+        return AllocationResult(
+            None,
+            trace,
+            0,
+            0,
+            0,
+            False,
+            len(raw_candidates),
+            None,
+            (perf_counter() - allocation_started) * 1_000,
+            (),
+        )
 
     seed = _greedy_seed(candidates, demand_vector)
     if seed is None:
         trace = tuple(
-            NodeDecision(node.node_id, False, rejected.get(node.node_id, "insufficient_total_stock"))
+            NodeDecision(
+                node.node_id,
+                False,
+                rejected.get(node.node_id, "insufficient_total_stock"),
+                node.distance_m,
+            )
             for node in sorted(raw_candidates, key=lambda item: item.node_id)
         )
-        return AllocationResult(None, trace, 0, 0, 0, False)
+        return AllocationResult(
+            None,
+            trace,
+            0,
+            0,
+            0,
+            False,
+            len(raw_candidates),
+            None,
+            (perf_counter() - allocation_started) * 1_000,
+            (),
+        )
 
     best_nodes, best_allocations = seed
+    greedy_shipments = len(best_nodes)
     best_nodes = tuple(sorted(best_nodes))
     best_distance_m = _total_distance(best_nodes, candidates)
     best_plan = _materialize_plan(sku_ids, best_nodes, best_allocations)
@@ -447,10 +551,21 @@ def allocate(
         else:
             reason = rejected.get(candidate.node_id, "not_selected_by_optimal_search")
             chosen = False
-        decisions.append(NodeDecision(candidate.node_id, chosen, reason))
+        decisions.append(
+            NodeDecision(candidate.node_id, chosen, reason, candidate.distance_m)
+        )
     for node_id, reason in rejected.items():
         if node_id not in raw_ids:
-            decisions.append(NodeDecision(node_id, False, reason))
+            decisions.append(NodeDecision(node_id, False, reason, 0))
+
+    nearer_rejections = _nearer_rejections(
+        demand_vector,
+        raw_candidates,
+        selected_ids,
+        rejected,
+        len(selected_ids),
+        capped,
+    )
 
     return AllocationResult(
         best_plan,
@@ -459,6 +574,10 @@ def allocate(
         best_distance_m,
         expansions,
         capped,
+        len(raw_candidates),
+        greedy_shipments,
+        (perf_counter() - allocation_started) * 1_000,
+        nearer_rejections,
     )
 
 

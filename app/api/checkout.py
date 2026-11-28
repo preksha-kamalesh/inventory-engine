@@ -968,27 +968,57 @@ def _fallback_allocation_trace(
     old_holds: Sequence[tuple[str, str, int]],
 ) -> str:
     existing_nodes = {node_id for _, node_id, _ in old_holds}
-    prior = {decision.node_id: decision.reason for decision in result.trace} if result else {}
-    node_ids = sorted(existing_nodes | set(prior))
-    return _json_text(
-        {
-            "search_expansions": result.search_expansions if result else 0,
-            "search_capped": result.search_capped if result else False,
-            "reallocation": "existing_holds_retained_after_two_contested_plans",
-            "nodes": [
-                {
-                    "node_id": node_id,
-                    "chosen": node_id in existing_nodes,
-                    "reason": (
-                        "existing_hold_retained_after_contention"
-                        if node_id in existing_nodes
-                        else f"rejected_after_contention:{prior[node_id]}"
-                    ),
-                }
-                for node_id in node_ids
-            ],
+    trace = (
+        json.loads(result.trace_json)
+        if result is not None
+        else {
+            "solver_status": "NOT_RUN",
+            "candidate_count": 0,
+            "search_expansions": 0,
+            "search_capped": False,
+            "solve_time_ms": 0.0,
+            "greedy_shipments": None,
+            "candidates": [],
+            "nearer_rejections": [],
         }
     )
+    trace["fallback_to_existing_holds"] = True
+    trace["reallocation"] = (
+        "existing_holds_retained_after_two_contested_plans"
+        if result is not None
+        else "existing_holds"
+    )
+    trace["chosen_shipments"] = len(existing_nodes)
+
+    candidates = trace["candidates"]
+    for candidate in candidates:
+        if candidate["node_id"] in existing_nodes:
+            candidate["chosen"] = True
+            candidate["reason"] = "existing_hold_retained"
+        else:
+            candidate["chosen"] = False
+            candidate["reason"] = (
+                f"rejected_after_contention:{candidate['reason']}"
+            )
+
+    selected_distances = [
+        candidate["distance_m"]
+        for candidate in candidates
+        if candidate["chosen"]
+    ]
+    furthest_chosen_distance = max(selected_distances, default=None)
+    trace["nearer_rejections"] = [
+        {
+            "node_id": candidate["node_id"],
+            "distance_m": candidate["distance_m"],
+            "reason": candidate["reason"],
+        }
+        for candidate in candidates
+        if not candidate["chosen"]
+        and furthest_chosen_distance is not None
+        and candidate["distance_m"] < furthest_chosen_distance
+    ]
+    return _json_text(trace)
 
 
 async def _finalize_paid_order_tx(
@@ -997,6 +1027,7 @@ async def _finalize_paid_order_tx(
     key: str,
     snapshot: AllocationSnapshot | None,
     *,
+    fallback_result: AllocationResult | None = None,
     store_response: bool = True,
     order_statuses: tuple[str, ...] = ("PENDING",),
 ) -> None:
@@ -1031,7 +1062,7 @@ async def _finalize_paid_order_tx(
                     f"reserved stock does not back existing hold for {sku_id} at {node_id}"
                 )
         final_holds = old_holds
-        allocation_trace = _fallback_allocation_trace(None, old_holds)
+        allocation_trace = _fallback_allocation_trace(fallback_result, old_holds)
     else:
         if old_holds != snapshot.old_holds or snapshot.result is None:
             raise StockChanged()
@@ -1214,8 +1245,10 @@ async def _finalize_payment_success(
             async with conn.transaction():
                 return await _read_allocation_snapshot(conn, start)
 
+    last_snapshot: AllocationSnapshot | None = None
     for attempt in range(2):
         snapshot = await read_snapshot()
+        last_snapshot = snapshot
 
         async def operation(conn: psycopg.AsyncConnection) -> None:
             async with conn.transaction():
@@ -1233,7 +1266,13 @@ async def _finalize_payment_success(
 
     async def fallback(conn: psycopg.AsyncConnection) -> None:
         async with conn.transaction():
-            await _finalize_paid_order_tx(conn, start, key, None)
+            await _finalize_paid_order_tx(
+                conn,
+                start,
+                key,
+                None,
+                fallback_result=last_snapshot.result if last_snapshot else None,
+            )
 
     await _run_transaction(pool, fallback)
     return _response(response_body, 201)
@@ -1376,7 +1415,7 @@ async def get_order(order_id: uuid.UUID, request: Request) -> dict[str, Any]:
 async def get_allocation_explanation(
     order_id: uuid.UUID,
     request: Request,
-) -> dict[str, str]:
+) -> dict[str, Any]:
     async with request.app.state.request_pool.connection() as conn:
         cursor = await conn.execute(
             """
@@ -1395,4 +1434,16 @@ async def get_allocation_explanation(
             status_code=404,
             detail="Allocation explanation not found",
         )
-    return {"order_id": str(row[0]), "trace": row[1]}
+    try:
+        explanation = json.loads(row[1])
+    except json.JSONDecodeError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="Stored allocation explanation is invalid",
+        ) from exc
+    if not isinstance(explanation, dict):
+        raise HTTPException(
+            status_code=500,
+            detail="Stored allocation explanation is invalid",
+        )
+    return {"order_id": str(row[0]), **explanation}

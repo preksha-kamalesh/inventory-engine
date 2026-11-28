@@ -446,9 +446,15 @@ async def test_payment_finalization_handles_overlapping_old_and_new_nodes() -> N
                 f"/orders/{fixture['order_id']}/allocation-explanation"
             )
         assert explanation.status_code == 200
-        trace = json.loads(explanation.json()["trace"])
-        assert trace["search_capped"] is False
-        assert {node["node_id"] for node in trace["nodes"] if node["chosen"]} == {
+        trace = explanation.json()
+        assert trace["solver_status"] == "OPTIMAL"
+        assert trace["candidate_count"] == 3
+        assert trace["search_expansions"] > 0
+        assert trace["solve_time_ms"] >= 0
+        assert trace["greedy_shipments"] == 2
+        assert trace["chosen_shipments"] == 2
+        assert trace["fallback_to_existing_holds"] is False
+        assert {node["node_id"] for node in trace["candidates"] if node["chosen"]} == {
             "new-node",
             "shared-node",
         }
@@ -581,6 +587,18 @@ async def test_contested_reallocation_keeps_existing_holds_without_overselling(
         assert seen_targets == ["near-node", "next-node"]
         assert order_status == ("CONFIRMED",)
         assert own_holds == [("old-node", 1)]
+        async with httpx.AsyncClient(base_url=_app_url()) as client:
+            explanation = await client.get(
+                f"/orders/{fixture['order_id']}/allocation-explanation"
+            )
+        assert explanation.status_code == 200
+        trace = explanation.json()
+        assert trace["fallback_to_existing_holds"] is True
+        assert (
+            trace["reallocation"]
+            == "existing_holds_retained_after_two_contested_plans"
+        )
+        assert trace["chosen_shipments"] == 1
         assert all(available + reserved + sold == initial for _, available, reserved, sold, initial in stock)
         assert all(reserved <= 1 and sold <= 1 for _, _, reserved, sold, _ in stock)
     finally:

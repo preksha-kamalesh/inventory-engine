@@ -293,8 +293,10 @@ async def _finalize_provider_charge(
     async def read_snapshot(conn: psycopg.AsyncConnection) -> AllocationSnapshot:
         return await _read_allocation_snapshot(conn, start)
 
+    last_snapshot: AllocationSnapshot | None = None
     for attempt in range(2):
         snapshot = await _transaction(settings, read_snapshot)
+        last_snapshot = snapshot
 
         async def operation(conn: psycopg.AsyncConnection) -> None:
             await _finalize_paid_order_tx(
@@ -328,6 +330,7 @@ async def _finalize_provider_charge(
             start,
             claim.idempotency_key,
             None,
+            fallback_result=last_snapshot.result if last_snapshot else None,
             store_response=False,
             order_statuses=("PENDING", "PAYMENT_UNKNOWN"),
         )
