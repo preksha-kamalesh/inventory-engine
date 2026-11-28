@@ -1,0 +1,9 @@
+services:
+  postgres:
+    ports: !reset []
+
+  mock-payment:
+    ports: !reset []
+
+  haproxy:
+    ports: !reset []

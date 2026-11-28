@@ -536,7 +536,9 @@ async def _lock_work_rows(
     conn: psycopg.AsyncConnection,
     start: CheckoutStart,
     key: str,
-) -> None:
+    *,
+    order_statuses: tuple[str, ...] = ("PENDING",),
+) -> str:
     cursor = await conn.execute(
         "SELECT request_hash FROM idempotency_keys "
         "WHERE scope = %s AND key = %s FOR NO KEY UPDATE",
@@ -562,7 +564,7 @@ async def _lock_work_rows(
     order = await cursor.fetchone()
     if order is None:
         raise RuntimeError("checkout order disappeared")
-    if order[0] != "PENDING":
+    if order[0] not in order_statuses:
         raise LeaseLost()
 
     cursor = await conn.execute(
@@ -577,6 +579,7 @@ async def _lock_work_rows(
         or saga[2] != start.lease_version
     ):
         raise LeaseLost()
+    return saga[0]
 
 
 async def _lock_payment(conn: psycopg.AsyncConnection, order_id: uuid.UUID) -> str:
@@ -594,11 +597,13 @@ async def _update_order_status(
     conn: psycopg.AsyncConnection,
     order_id: uuid.UUID,
     status: str,
+    *,
+    expected_statuses: tuple[str, ...] = ("PENDING",),
 ) -> None:
     cursor = await conn.execute(
         "UPDATE orders SET status = %s, updated_at = clock_timestamp() "
-        "WHERE id = %s AND status = 'PENDING'",
-        (status, order_id),
+        "WHERE id = %s AND status = ANY(%s)",
+        (status, order_id, list(expected_statuses)),
     )
     if cursor.rowcount != 1:
         raise LeaseLost()
@@ -625,6 +630,7 @@ async def _update_saga(
     state: str,
     *,
     release_lease: bool = False,
+    retry_delay_s: float = 1.0,
 ) -> None:
     cursor = await conn.execute(
         """
@@ -632,7 +638,8 @@ async def _update_saga(
         SET state = %s,
             lease_owner = CASE WHEN %s THEN NULL ELSE lease_owner END,
             lease_until = CASE WHEN %s THEN NULL ELSE lease_until END,
-            next_retry_at = CASE WHEN %s THEN clock_timestamp() + interval '1 second'
+            next_retry_at = CASE WHEN %s
+                                 THEN clock_timestamp() + make_interval(secs => %s)
                                  ELSE NULL END,
             attempts = attempts + CASE WHEN %s THEN 1 ELSE 0 END,
             updated_at = clock_timestamp()
@@ -644,6 +651,7 @@ async def _update_saga(
             release_lease,
             release_lease,
             state == "PAYMENT_UNKNOWN",
+            retry_delay_s,
             state == "PAYMENT_UNKNOWN",
             start.order_id,
             start.lease_version,

@@ -1,95 +1,231 @@
 import asyncio
 import os
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 import httpx
 import psycopg
 import pytest
+from fastapi import FastAPI
 
 from harness.data_gen import generate_dataset
 from harness.invariant_checker import check_invariants
 from harness.mock_payment.main import create_app
 
 
+@asynccontextmanager
+async def _payment_client() -> AsyncIterator[tuple[FastAPI, httpx.AsyncClient]]:
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://payment",
+        ) as client:
+            yield app, client
+
+
+async def _delete_provider_key(key: str) -> None:
+    async with await psycopg.AsyncConnection.connect(_database_url()) as conn:
+        async with conn.transaction():
+            await conn.execute(
+                "DELETE FROM mock_payment.charges WHERE provider_key = %s",
+                (key,),
+            )
+
+
 @pytest.mark.asyncio
 async def test_void_tombstone_rejects_late_charge() -> None:
-    app = create_app()
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://payment") as client:
-        configured = await client.post(
-            "/admin/config",
-            json={"mode": "late_charge", "late_charge_delay_s": 0.05},
-        )
-        assert configured.status_code == 200
+    key = f"pay:{uuid.uuid4()}"
+    try:
+        async with _payment_client() as (app, client):
+            configured = await client.post(
+                "/admin/config",
+                json={"mode": "late_charge", "late_charge_delay_s": 0.05},
+            )
+            assert configured.status_code == 200
+            charge = await client.post(
+                "/charges",
+                headers={"Idempotency-Key": key},
+                json={"amount_cents": 1234},
+            )
+            assert charge.status_code == 504
+            assert charge.json()["status"] == "UNKNOWN"
 
-        key = f"pay:{uuid.uuid4()}"
-        charge = await client.post(
-            "/charges",
-            headers={"Idempotency-Key": key},
-            json={"amount_cents": 1234},
-        )
-        assert charge.status_code == 504
-        assert charge.json()["status"] == "UNKNOWN"
+            void = await client.post(f"/charges/{key}/void")
+            assert void.status_code == 200
+            assert void.json()["status"] == "VOID"
 
-        void = await client.post(f"/charges/{key}/void")
-        assert void.status_code == 200
-        assert void.json()["status"] == "VOID"
+            await app.state.payment_state.late_tasks[key]
+            status = await client.get(f"/charges/{key}")
+            ledger = await client.get("/admin/ledger")
 
-        await app.state.payment_state.late_tasks[key]
-        status = await client.get(f"/charges/{key}")
-        ledger = await client.get("/admin/ledger")
-
-    assert status.json()["status"] == "VOID"
-    assert all(charge["key"] != key for charge in ledger.json()["charges"])
+            assert status.json()["status"] == "VOID"
+            assert all(charge["key"] != key for charge in ledger.json()["charges"])
+    finally:
+        await _delete_provider_key(key)
 
 
 @pytest.mark.asyncio
 async def test_late_charge_is_recorded_when_not_voided() -> None:
-    app = create_app()
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://payment") as client:
-        await client.post(
-            "/admin/config",
-            json={"mode": "late_charge", "late_charge_delay_s": 0},
-        )
-        key = f"pay:{uuid.uuid4()}"
-        response = await client.post(
-            "/charges",
-            headers={"Idempotency-Key": key},
-            json={"amount_cents": 1234},
-        )
-        await app.state.payment_state.late_tasks[key]
-        status = await client.get(f"/charges/{key}")
-        ledger = await client.get("/admin/ledger")
+    key = f"pay:{uuid.uuid4()}"
+    try:
+        async with _payment_client() as (app, client):
+            await client.post(
+                "/admin/config",
+                json={"mode": "late_charge", "late_charge_delay_s": 0},
+            )
+            response = await client.post(
+                "/charges",
+                headers={"Idempotency-Key": key},
+                json={"amount_cents": 1234},
+            )
+            await app.state.payment_state.late_tasks[key]
+            status = await client.get(f"/charges/{key}")
+            ledger = await client.get("/admin/ledger")
 
-    assert response.status_code == 504
-    assert status.json()["status"] == "CHARGED"
-    assert any(charge["key"] == key for charge in ledger.json()["charges"])
+            assert response.status_code == 504
+            assert status.json()["status"] == "CHARGED"
+            assert any(charge["key"] == key for charge in ledger.json()["charges"])
+    finally:
+        await _delete_provider_key(key)
 
 
 @pytest.mark.asyncio
 async def test_voiding_charged_key_reports_already_charged_without_mutation() -> None:
-    app = create_app()
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://payment") as client:
-        await client.post("/admin/config", json={"mode": "success"})
-        key = f"pay:{uuid.uuid4()}"
-        charge = await client.post(
-            "/charges",
-            headers={"Idempotency-Key": key},
-            json={"amount_cents": 875},
-        )
-        before = await client.get("/admin/ledger")
+    key = f"pay:{uuid.uuid4()}"
+    try:
+        async with _payment_client() as (_, client):
+            await client.post("/admin/config", json={"mode": "success"})
+            charge = await client.post(
+                "/charges",
+                headers={"Idempotency-Key": key},
+                json={"amount_cents": 875},
+            )
+            before = await client.get("/admin/ledger")
 
-        void = await client.post(f"/charges/{key}/void")
-        after = await client.get("/admin/ledger")
-        status = await client.get(f"/charges/{key}")
+            void = await client.post(f"/charges/{key}/void")
+            after = await client.get("/admin/ledger")
+            status = await client.get(f"/charges/{key}")
 
-    assert charge.status_code == 200
-    assert void.status_code == 409
-    assert void.json()["status"] == "ALREADY_CHARGED"
-    assert before.json() == after.json()
-    assert status.json()["status"] == "CHARGED"
+            assert charge.status_code == 200
+            assert void.status_code == 409
+            assert void.json()["status"] == "ALREADY_CHARGED"
+            assert before.json() == after.json()
+            assert status.json()["status"] == "CHARGED"
+    finally:
+        await _delete_provider_key(key)
+
+
+@pytest.mark.asyncio
+async def test_charges_survive_provider_app_restart() -> None:
+    key = f"pay:{uuid.uuid4()}"
+    try:
+        async with _payment_client() as (_, client):
+            await client.post("/admin/config", json={"mode": "success"})
+            original = await client.post(
+                "/charges",
+                headers={"Idempotency-Key": key},
+                json={"amount_cents": 1234},
+            )
+
+        async with _payment_client() as (_, client):
+            await client.post("/admin/config", json={"mode": "decline"})
+            replay = await client.post(
+                "/charges",
+                headers={"Idempotency-Key": key},
+                json={"amount_cents": 1234},
+            )
+            mismatch = await client.post(
+                "/charges",
+                headers={"Idempotency-Key": key},
+                json={"amount_cents": 1235},
+            )
+            status = await client.get(f"/charges/{key}")
+            ledger = await client.get("/admin/ledger")
+
+        assert replay.status_code == original.status_code == 200
+        assert replay.content == original.content
+        assert mismatch.status_code == 422
+        assert status.json()["status"] == "CHARGED"
+        matching = [
+            charge for charge in ledger.json()["charges"] if charge["key"] == key
+        ]
+        assert len(matching) == 1
+        assert matching[0]["key"] == key
+        assert matching[0]["amount_cents"] == 1234
+        assert isinstance(matching[0]["charged_at"], str)
+    finally:
+        await _delete_provider_key(key)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_replays_create_one_provider_charge() -> None:
+    key = f"pay:{uuid.uuid4()}"
+    try:
+        async with _payment_client() as (_, client):
+            await client.post("/admin/config", json={"mode": "success"})
+            first, second = await asyncio.gather(
+                client.post(
+                    "/charges",
+                    headers={"Idempotency-Key": key},
+                    json={"amount_cents": 2345},
+                ),
+                client.post(
+                    "/charges",
+                    headers={"Idempotency-Key": key},
+                    json={"amount_cents": 2345},
+                ),
+            )
+            ledger = await client.get("/admin/ledger")
+
+        assert first.status_code == second.status_code == 200
+        assert first.content == second.content
+        matching = [
+            charge for charge in ledger.json()["charges"] if charge["key"] == key
+        ]
+        assert len(matching) == 1
+        assert matching[0]["amount_cents"] == 2345
+    finally:
+        await _delete_provider_key(key)
+
+
+@pytest.mark.asyncio
+async def test_void_tombstone_survives_provider_app_restart() -> None:
+    key = f"pay:{uuid.uuid4()}"
+    try:
+        async with _payment_client() as (first_app, client):
+            await client.post(
+                "/admin/config",
+                json={"mode": "late_charge", "late_charge_delay_s": 0.05},
+            )
+            response = await client.post(
+                "/charges",
+                headers={"Idempotency-Key": key},
+                json={"amount_cents": 1234},
+            )
+            void = await client.post(f"/charges/{key}/void")
+            await first_app.state.payment_state.late_tasks[key]
+
+        async with _payment_client() as (_, client):
+            await client.post("/admin/config", json={"mode": "success"})
+            replay = await client.post(
+                "/charges",
+                headers={"Idempotency-Key": key},
+                json={"amount_cents": 1234},
+            )
+            status = await client.get(f"/charges/{key}")
+            ledger = await client.get("/admin/ledger")
+
+        assert response.status_code == 504
+        assert void.status_code == 200
+        assert replay.status_code == 200
+        assert replay.json()["status"] == "VOID"
+        assert status.json()["status"] == "VOID"
+        assert all(charge["key"] != key for charge in ledger.json()["charges"])
+    finally:
+        await _delete_provider_key(key)
 
 
 @pytest.mark.asyncio
@@ -108,24 +244,27 @@ async def test_config_forces_payment_outcomes(
     expected_status: str,
     expected_ledger_count: int,
 ) -> None:
-    app = create_app()
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://payment") as client:
-        configured = await client.post("/admin/config", json={"mode": mode})
-        assert configured.status_code == 200
-        key = f"pay:{uuid.uuid4()}"
-        response = await client.post(
-            "/charges",
-            headers={"Idempotency-Key": key},
-            json={"amount_cents": 975},
-        )
-        status = await client.get(f"/charges/{key}")
-        ledger = await client.get("/admin/ledger")
+    key = f"pay:{uuid.uuid4()}"
+    try:
+        async with _payment_client() as (_, client):
+            configured = await client.post("/admin/config", json={"mode": mode})
+            assert configured.status_code == 200
+            response = await client.post(
+                "/charges",
+                headers={"Idempotency-Key": key},
+                json={"amount_cents": 975},
+            )
+            status = await client.get(f"/charges/{key}")
+            ledger = await client.get("/admin/ledger")
 
-    assert response.status_code == expected_code
-    assert status.json()["status"] == expected_status
-    matching = [charge for charge in ledger.json()["charges"] if charge["key"] == key]
-    assert len(matching) == expected_ledger_count
+            assert response.status_code == expected_code
+            assert status.json()["status"] == expected_status
+            matching = [
+                charge for charge in ledger.json()["charges"] if charge["key"] == key
+            ]
+            assert len(matching) == expected_ledger_count
+    finally:
+        await _delete_provider_key(key)
 
 
 def test_data_generator_is_fixed_and_matches_inventory_shape() -> None:
@@ -164,8 +303,20 @@ def _insert_inventory(conn: psycopg.Connection, sku: str, *, reserved: int = 0, 
     )
 
 
-def _check(conn: psycopg.Connection, ledger: dict) -> dict[str, bool]:
-    return {result.name: result.passed for result in check_invariants(conn, ledger)}
+def _check(
+    conn: psycopg.Connection,
+    ledger: dict,
+    *,
+    payment_order_ids: list[uuid.UUID] | None = None,
+) -> dict[str, bool]:
+    return {
+        result.name: result.passed
+        for result in check_invariants(
+            conn,
+            ledger,
+            payment_order_ids=payment_order_ids,
+        )
+    }
 
 
 def test_checker_detects_reservation_hold_mismatch() -> None:
@@ -228,6 +379,7 @@ def test_checker_detects_confirmed_allocation_mismatch() -> None:
             checks = _check(
                 conn,
                 {"charges": [{"key": provider_key, "amount_cents": 500}]},
+                payment_order_ids=[order_id],
             )
             assert checks["invariant 3"]
             assert checks["invariant 6"]
@@ -260,7 +412,7 @@ def test_checker_detects_payment_ledger_mismatch() -> None:
                 (order_id, provider_key),
             )
 
-            checks = _check(conn, {"charges": []})
+            checks = _check(conn, {"charges": []}, payment_order_ids=[order_id])
             assert checks["invariant 3"]
             assert checks["invariant 4"]
             raise psycopg.Rollback()

@@ -106,6 +106,11 @@ async def _cleanup(skus: list[str], keys: list[str]) -> None:
             order_ids = [row[0] for row in orders]
             if order_ids:
                 await conn.execute(
+                    "DELETE FROM mock_payment.charges WHERE provider_key IN "
+                    "(SELECT provider_key FROM payments WHERE order_id = ANY(%s))",
+                    (order_ids,),
+                )
+                await conn.execute(
                     "DELETE FROM allocation_explanations WHERE order_id = ANY(%s)",
                     (order_ids,),
                 )

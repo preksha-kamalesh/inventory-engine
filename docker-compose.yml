@@ -24,6 +24,11 @@ services:
     command: ["uvicorn", "harness.mock_payment.main:app", "--host", "0.0.0.0", "--port", "8001"]
     ports:
       - "8001:8001"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-inventory}:${POSTGRES_PASSWORD:-inventory}@postgres:5432/${POSTGRES_DB:-inventory}
+    depends_on:
+      postgres:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/admin/ledger', timeout=2)"]
       interval: 5s

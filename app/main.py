@@ -14,6 +14,7 @@ from app.api.checkout import router as checkout_router
 from app.api.reservations import router as reservation_router
 from app.config import Settings, load_settings
 from app.db.pool import create_health_pool, create_request_pool
+from app.workers.reconciler import run_reconciler
 from app.workers.sweeper import run_sweeper
 
 
@@ -80,16 +81,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         fastapi_app.state.payment_client = payment_client
         sweeper_stop = asyncio.Event()
+        reconciler_stop = asyncio.Event()
         sweeper_task = asyncio.create_task(
             run_sweeper(cfg, sweeper_stop),
             name="reservation-sweeper",
+        )
+        reconciler_task = asyncio.create_task(
+            run_reconciler(cfg, reconciler_stop),
+            name="saga-reconciler",
         )
         logger.info("replica pools opened")
         try:
             yield
         finally:
             sweeper_stop.set()
+            reconciler_stop.set()
             await sweeper_task
+            await reconciler_task
             await payment_client.aclose()
             await health_pool.close()
             await request_pool.close()

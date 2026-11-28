@@ -1,6 +1,7 @@
 import argparse
 import os
 import sys
+import uuid
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,7 +21,9 @@ def check_invariants(
     ledger: dict[str, Any],
     *,
     drained: bool = False,
+    payment_order_ids: list[uuid.UUID] | None = None,
 ) -> list[CheckResult]:
+    """Check all invariants; payment_order_ids scopes only focused test checks."""
     results: list[CheckResult] = []
 
     row = conn.execute(
@@ -142,7 +145,9 @@ def check_invariants(
         SELECT o.status, p.provider_key, p.amount_cents
         FROM orders o
         LEFT JOIN payments p ON p.order_id = o.id
-        """
+        WHERE (%s::uuid[] IS NULL OR o.id = ANY(%s))
+        """,
+        (payment_order_ids, payment_order_ids),
     ).fetchall()
     payment_errors = 0
     for status, provider_key, amount_cents in orders:
