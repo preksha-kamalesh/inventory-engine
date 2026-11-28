@@ -1,2 +1,9 @@
 Aptos*.pdf
 harness/load-results-*.jsonl
+
+# Generated validation results
+harness/results-*/
+harness/load-results-chaos-*.jsonl
+
+# macOS metadata
+.DS_Store
