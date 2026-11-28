@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import json
@@ -11,6 +12,7 @@ from fastapi.responses import JSONResponse
 from app.api.reservations import router as reservation_router
 from app.config import Settings, load_settings
 from app.db.pool import create_health_pool, create_request_pool
+from app.workers.sweeper import run_sweeper
 
 
 class JsonLogFormatter(logging.Formatter):
@@ -69,10 +71,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         fastapi_app.state.settings = cfg
         fastapi_app.state.request_pool = request_pool
         fastapi_app.state.health_pool = health_pool
+        sweeper_stop = asyncio.Event()
+        sweeper_task = asyncio.create_task(
+            run_sweeper(cfg, sweeper_stop),
+            name="reservation-sweeper",
+        )
         logger.info("replica pools opened")
         try:
             yield
         finally:
+            sweeper_stop.set()
+            await sweeper_task
             await health_pool.close()
             await request_pool.close()
             logger.info("replica pools closed")

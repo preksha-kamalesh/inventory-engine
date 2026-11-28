@@ -15,6 +15,7 @@ class Settings:
     db_lock_timeout_ms: int
     db_statement_timeout_ms: int
     db_idle_in_tx_timeout_ms: int
+    reservation_ttl_s: int
     log_level: str
 
 
@@ -33,5 +34,6 @@ def load_settings() -> Settings:
         db_lock_timeout_ms=int(os.environ.get("DB_LOCK_TIMEOUT_MS", "2000")),
         db_statement_timeout_ms=int(os.environ.get("DB_STATEMENT_TIMEOUT_MS", "5000")),
         db_idle_in_tx_timeout_ms=int(os.environ.get("DB_IDLE_IN_TX_TIMEOUT_MS", "5000")),
+        reservation_ttl_s=int(os.environ.get("RESERVATION_TTL_S", "300")),
         log_level=os.environ.get("LOG_LEVEL", "INFO").upper(),
     )

@@ -174,16 +174,18 @@ async def _create_reservation(
     conn: psycopg.AsyncConnection,
     reservation_id: uuid.UUID,
     body: ReservationRequest,
+    ttl_seconds: int,
 ) -> datetime:
     cursor = await conn.execute(
         "INSERT INTO reservations "
         "(id, customer_id, customer_location, expires_at) "
-        "VALUES (%s, %s, %s, clock_timestamp() + interval '5 minutes') "
+        "VALUES (%s, %s, %s, clock_timestamp() + make_interval(secs => %s)) "
         "RETURNING expires_at",
         (
             reservation_id,
             body.customer_id,
             Jsonb(body.customer_location) if body.customer_location is not None else None,
+            ttl_seconds,
         ),
     )
     return (await cursor.fetchone())[0]
@@ -217,6 +219,7 @@ async def _finish_reservation(
     body: ReservationRequest,
     demand: dict[str, int],
     initial_plan: tuple[Hold, ...],
+    ttl_seconds: int,
 ) -> Response:
     async with conn.transaction():
         replay = await _claim_idempotency_key(conn, key, request_hash)
@@ -229,7 +232,12 @@ async def _finish_reservation(
             try:
                 async with conn.transaction():
                     reservation_id = uuid.uuid4()
-                    expires_at = await _create_reservation(conn, reservation_id, body)
+                    expires_at = await _create_reservation(
+                        conn,
+                        reservation_id,
+                        body,
+                        ttl_seconds,
+                    )
                     locked_rows = await _lock_chosen_stock(conn, current_plan)
                     locked_plan = plan_reservation(demand, locked_rows)
                     if locked_plan is None:
@@ -260,7 +268,12 @@ async def _finish_reservation(
         try:
             async with conn.transaction():
                 reservation_id = uuid.uuid4()
-                expires_at = await _create_reservation(conn, reservation_id, body)
+                expires_at = await _create_reservation(
+                    conn,
+                    reservation_id,
+                    body,
+                    ttl_seconds,
+                )
                 locked_rows = await _lock_all_cart_stock(conn, sku_ids)
                 final_plan = plan_reservation(demand, locked_rows)
                 if final_plan is None:
@@ -333,6 +346,7 @@ async def create_reservation(
     demand = _demand(body)
     sku_ids = sorted(demand)
     pool = request.app.state.request_pool
+    ttl_seconds = request.app.state.settings.reservation_ttl_s
 
     async with pool.connection() as conn:
         async with conn.transaction():
@@ -359,6 +373,7 @@ async def create_reservation(
                     body,
                     demand,
                     plan,
+                    ttl_seconds,
                 )
         except psycopg.Error as exc:
             if exc.sqlstate not in {"40P01", "55P03"}:

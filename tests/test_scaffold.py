@@ -41,6 +41,14 @@ def test_json_log_formatter_includes_replica_id() -> None:
     assert "timestamp" in parsed
 
 
+def test_reservation_ttl_setting_defaults_and_reads_environment(monkeypatch) -> None:
+    monkeypatch.delenv("RESERVATION_TTL_S", raising=False)
+    assert load_settings().reservation_ttl_s == 300
+
+    monkeypatch.setenv("RESERVATION_TTL_S", "45")
+    assert load_settings().reservation_ttl_s == 45
+
+
 @pytest.mark.asyncio
 async def test_schema_tables_and_indexes_exist() -> None:
     expected_tables = {
