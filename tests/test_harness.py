@@ -271,6 +271,11 @@ def test_data_generator_is_fixed_and_matches_inventory_shape() -> None:
     nodes, skus, inventory = generate_dataset()
 
     assert len(nodes) == 205
+    assert all(
+        isinstance(node["latitude"], float)
+        and isinstance(node["longitude"], float)
+        for node in nodes
+    )
     assert {nodes[0]["node_id"], nodes[4]["node_id"], nodes[5]["node_id"], nodes[-1]["node_id"]} == {
         "W1",
         "W5",

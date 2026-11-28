@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
-from app.domain.allocator import Hold, StockRow, plan_reservation
+from app.domain.allocator import Hold, StockRow, distance_stock_rows, plan_reservation
 
 
 logger = logging.getLogger(__name__)
@@ -98,13 +98,22 @@ def _replay_or_conflict(
 async def _read_stock(
     conn: psycopg.AsyncConnection,
     sku_ids: list[str],
+    customer_location: dict[str, Any] | None,
 ) -> list[StockRow]:
     cursor = await conn.execute(
-        "SELECT sku_id, node_id, available FROM inventory_balances "
-        "WHERE sku_id = ANY(%s) ORDER BY sku_id, node_id",
+        """
+        SELECT b.sku_id, b.node_id, b.available, n.latitude, n.longitude
+        FROM inventory_balances AS b
+        LEFT JOIN fulfillment_nodes AS n ON n.node_id = b.node_id
+        WHERE b.sku_id = ANY(%s)
+        ORDER BY b.sku_id, b.node_id
+        """,
         (sku_ids,),
     )
-    return [StockRow(*row) for row in await cursor.fetchall()]
+    try:
+        return distance_stock_rows(await cursor.fetchall(), customer_location)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 async def _claim_idempotency_key(
@@ -145,29 +154,48 @@ async def _store_response(
 async def _lock_chosen_stock(
     conn: psycopg.AsyncConnection,
     plan: tuple[Hold, ...],
+    customer_location: dict[str, Any] | None,
 ) -> list[StockRow]:
     sku_ids = [hold.sku_id for hold in plan]
     node_ids = [hold.node_id for hold in plan]
     cursor = await conn.execute(
-        "SELECT sku_id, node_id, available FROM inventory_balances "
-        "WHERE (sku_id, node_id) IN "
-        "(SELECT * FROM unnest(%s::text[], %s::text[])) "
-        "ORDER BY sku_id, node_id FOR NO KEY UPDATE",
+        """
+        SELECT b.sku_id, b.node_id, b.available, n.latitude, n.longitude
+        FROM inventory_balances AS b
+        LEFT JOIN fulfillment_nodes AS n ON n.node_id = b.node_id
+        WHERE (b.sku_id, b.node_id) IN
+          (SELECT * FROM unnest(%s::text[], %s::text[]))
+        ORDER BY b.sku_id, b.node_id
+        FOR NO KEY UPDATE OF b
+        """,
         (sku_ids, node_ids),
     )
-    return [StockRow(*row) for row in await cursor.fetchall()]
+    try:
+        return distance_stock_rows(await cursor.fetchall(), customer_location)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 async def _lock_all_cart_stock(
     conn: psycopg.AsyncConnection,
     sku_ids: list[str],
+    customer_location: dict[str, Any] | None,
 ) -> list[StockRow]:
     cursor = await conn.execute(
-        "SELECT sku_id, node_id, available FROM inventory_balances "
-        "WHERE sku_id = ANY(%s) ORDER BY sku_id, node_id FOR NO KEY UPDATE",
+        """
+        SELECT b.sku_id, b.node_id, b.available, n.latitude, n.longitude
+        FROM inventory_balances AS b
+        LEFT JOIN fulfillment_nodes AS n ON n.node_id = b.node_id
+        WHERE b.sku_id = ANY(%s)
+        ORDER BY b.sku_id, b.node_id
+        FOR NO KEY UPDATE OF b
+        """,
         (sku_ids,),
     )
-    return [StockRow(*row) for row in await cursor.fetchall()]
+    try:
+        return distance_stock_rows(await cursor.fetchall(), customer_location)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 async def _create_reservation(
@@ -219,6 +247,7 @@ async def _finish_reservation(
     body: ReservationRequest,
     demand: dict[str, int],
     initial_plan: tuple[Hold, ...],
+    customer_location: dict[str, Any] | None,
     ttl_seconds: int,
 ) -> Response:
     async with conn.transaction():
@@ -238,7 +267,11 @@ async def _finish_reservation(
                         body,
                         ttl_seconds,
                     )
-                    locked_rows = await _lock_chosen_stock(conn, current_plan)
+                    locked_rows = await _lock_chosen_stock(
+                        conn,
+                        current_plan,
+                        customer_location,
+                    )
                     locked_plan = plan_reservation(demand, locked_rows)
                     if locked_plan is None:
                         raise StockChanged()
@@ -259,7 +292,10 @@ async def _finish_reservation(
                     )
                     return _response(response_body, 201)
             except StockChanged:
-                current_plan = plan_reservation(demand, await _read_stock(conn, sku_ids))
+                current_plan = plan_reservation(
+                    demand,
+                    await _read_stock(conn, sku_ids, customer_location),
+                )
                 if current_plan is None:
                     response_body = _json_text({"error": "OUT_OF_STOCK"})
                     await _store_response(conn, key, None, 409, response_body)
@@ -274,7 +310,11 @@ async def _finish_reservation(
                     body,
                     ttl_seconds,
                 )
-                locked_rows = await _lock_all_cart_stock(conn, sku_ids)
+                locked_rows = await _lock_all_cart_stock(
+                    conn,
+                    sku_ids,
+                    customer_location,
+                )
                 final_plan = plan_reservation(demand, locked_rows)
                 if final_plan is None:
                     raise StockChanged()
@@ -353,7 +393,7 @@ async def create_reservation(
             existing = await _read_idempotency(conn, idempotency_key)
             if existing is not None:
                 return _replay_or_conflict(existing, request_hash)
-            stock_rows = await _read_stock(conn, sku_ids)
+            stock_rows = await _read_stock(conn, sku_ids, body.customer_location)
 
     plan = plan_reservation(demand, stock_rows)
     if plan is None:
@@ -373,6 +413,7 @@ async def create_reservation(
                     body,
                     demand,
                     plan,
+                    body.customer_location,
                     ttl_seconds,
                 )
         except psycopg.Error as exc:
@@ -390,7 +431,11 @@ async def create_reservation(
             await asyncio.sleep(random.uniform(0.005, 0.025))
             async with pool.connection() as conn:
                 async with conn.transaction():
-                    stock_rows = await _read_stock(conn, sku_ids)
+                    stock_rows = await _read_stock(
+                        conn,
+                        sku_ids,
+                        body.customer_location,
+                    )
             plan = plan_reservation(demand, stock_rows)
             if plan is None:
                 return await _record_out_of_stock_with_retries(

@@ -5,6 +5,12 @@ CREATE TABLE sku_prices (
     price_cents INT  NOT NULL CHECK (price_cents > 0)
 );
 
+CREATE TABLE fulfillment_nodes (
+    node_id   TEXT NOT NULL PRIMARY KEY,
+    latitude  DOUBLE PRECISION NOT NULL CHECK (latitude BETWEEN -90 AND 90),
+    longitude DOUBLE PRECISION NOT NULL CHECK (longitude BETWEEN -180 AND 180)
+);
+
 CREATE TABLE inventory_balances (
     sku_id            TEXT NOT NULL,
     node_id           TEXT NOT NULL,

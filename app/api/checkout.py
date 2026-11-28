@@ -6,7 +6,7 @@ import random
 import uuid
 from collections import Counter
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, TypeVar
+from typing import Any, Awaitable, Callable, Sequence, TypeVar
 
 import httpx
 import psycopg
@@ -18,7 +18,14 @@ from psycopg_pool import AsyncConnectionPool
 
 from app.api.reservations import ReservationItem
 from app.config import Settings
-from app.domain.allocator import Hold, StockRow, plan_reservation
+from app.domain.allocator import (
+    AllocationResult,
+    Hold,
+    StockRow,
+    allocate,
+    distance_stock_rows,
+    plan_reservation,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -71,6 +78,13 @@ class CheckoutStart:
     amount_cents: int
     lease_owner: str
     lease_version: int
+
+
+@dataclass(frozen=True)
+class AllocationSnapshot:
+    demand: dict[str, int]
+    old_holds: tuple[tuple[str, str, int], ...]
+    result: AllocationResult | None
 
 
 def _json_text(body: dict[str, Any]) -> str:
@@ -204,44 +218,68 @@ async def _mark_in_progress(
 async def _read_stock(
     conn: psycopg.AsyncConnection,
     sku_ids: list[str],
+    customer_location: dict[str, Any] | None = None,
 ) -> list[StockRow]:
     cursor = await conn.execute(
-        "SELECT sku_id, node_id, available FROM inventory_balances "
-        "WHERE sku_id = ANY(%s) ORDER BY sku_id, node_id",
+        """
+        SELECT b.sku_id, b.node_id, b.available, n.latitude, n.longitude
+        FROM inventory_balances AS b
+        LEFT JOIN fulfillment_nodes AS n ON n.node_id = b.node_id
+        WHERE b.sku_id = ANY(%s)
+        ORDER BY b.sku_id, b.node_id
+        """,
         (sku_ids,),
     )
-    return [StockRow(*row) for row in await cursor.fetchall()]
+    try:
+        return distance_stock_rows(await cursor.fetchall(), customer_location)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 async def _lock_plan_stock(
     conn: psycopg.AsyncConnection,
     plan: tuple[Hold, ...],
+    customer_location: dict[str, Any] | None,
 ) -> list[StockRow]:
     cursor = await conn.execute(
         """
-        SELECT sku_id, node_id, available
-        FROM inventory_balances
-        WHERE (sku_id, node_id) IN (
+        SELECT b.sku_id, b.node_id, b.available, n.latitude, n.longitude
+        FROM inventory_balances AS b
+        LEFT JOIN fulfillment_nodes AS n ON n.node_id = b.node_id
+        WHERE (b.sku_id, b.node_id) IN (
             SELECT * FROM unnest(%s::text[], %s::text[])
         )
-        ORDER BY sku_id, node_id
-        FOR NO KEY UPDATE
+        ORDER BY b.sku_id, b.node_id
+        FOR NO KEY UPDATE OF b
         """,
         ([hold.sku_id for hold in plan], [hold.node_id for hold in plan]),
     )
-    return [StockRow(*row) for row in await cursor.fetchall()]
+    try:
+        return distance_stock_rows(await cursor.fetchall(), customer_location)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 async def _lock_all_cart_stock(
     conn: psycopg.AsyncConnection,
     sku_ids: list[str],
+    customer_location: dict[str, Any] | None,
 ) -> list[StockRow]:
     cursor = await conn.execute(
-        "SELECT sku_id, node_id, available FROM inventory_balances "
-        "WHERE sku_id = ANY(%s) ORDER BY sku_id, node_id FOR NO KEY UPDATE",
+        """
+        SELECT b.sku_id, b.node_id, b.available, n.latitude, n.longitude
+        FROM inventory_balances AS b
+        LEFT JOIN fulfillment_nodes AS n ON n.node_id = b.node_id
+        WHERE b.sku_id = ANY(%s)
+        ORDER BY b.sku_id, b.node_id
+        FOR NO KEY UPDATE OF b
+        """,
         (sku_ids,),
     )
-    return [StockRow(*row) for row in await cursor.fetchall()]
+    try:
+        return distance_stock_rows(await cursor.fetchall(), customer_location)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 async def _price_amount(
@@ -358,9 +396,13 @@ async def _create_direct_checkout(
         settings,
     )
     locked_rows = (
-        await _lock_all_cart_stock(conn, sorted(demand))
+        await _lock_all_cart_stock(
+            conn,
+            sorted(demand),
+            body.customer_location,
+        )
         if lock_all
-        else await _lock_plan_stock(conn, plan)
+        else await _lock_plan_stock(conn, plan, body.customer_location)
     )
     locked_plan = plan_reservation(demand, locked_rows)
     if locked_plan is None:
@@ -493,7 +535,11 @@ async def _start_checkout(
                         except StockChanged:
                             plan = plan_reservation(
                                 demand,
-                                await _read_stock(conn, sorted(demand)),
+                                await _read_stock(
+                                    conn,
+                                    sorted(demand),
+                                    body.customer_location,
+                                ),
                             )
                             if plan is None:
                                 raise CheckoutRejected("OUT_OF_STOCK")
@@ -732,6 +778,285 @@ async def _change_reserved_stock(
             )
 
 
+async def _read_allocation_snapshot(
+    conn: psycopg.AsyncConnection,
+    start: CheckoutStart,
+) -> AllocationSnapshot:
+    cursor = await conn.execute(
+        "SELECT customer_location FROM orders WHERE id = %s",
+        (start.order_id,),
+    )
+    location_row = await cursor.fetchone()
+    if location_row is None:
+        raise RuntimeError("checkout order disappeared before allocation")
+    customer_location = location_row[0]
+    if customer_location is not None and not isinstance(customer_location, dict):
+        raise RuntimeError("checkout order has an invalid customer location")
+
+    cursor = await conn.execute(
+        "SELECT sku_id, quantity FROM order_lines "
+        "WHERE order_id = %s ORDER BY sku_id",
+        (start.order_id,),
+    )
+    demand = dict(await cursor.fetchall())
+    if not demand:
+        raise RuntimeError("checkout order has no lines")
+
+    cursor = await conn.execute(
+        "SELECT sku_id, node_id, quantity FROM reservation_holds "
+        "WHERE reservation_id = %s ORDER BY sku_id, node_id",
+        (start.reservation_id,),
+    )
+    old_holds = tuple(await cursor.fetchall())
+    if not old_holds:
+        raise RuntimeError("checkout reservation has no holds")
+    held_totals: Counter[str] = Counter()
+    own_stock: Counter[tuple[str, str]] = Counter()
+    for sku_id, node_id, quantity in old_holds:
+        held_totals[sku_id] += quantity
+        own_stock[(sku_id, node_id)] += quantity
+    if dict(held_totals) != demand:
+        raise RuntimeError("checkout reservation holds do not match its order lines")
+
+    rows = await _read_stock(conn, sorted(demand), customer_location)
+    stock_with_holds = [
+        StockRow(
+            row.sku_id,
+            row.node_id,
+            row.available + own_stock[(row.sku_id, row.node_id)],
+            row.distance_m,
+        )
+        for row in rows
+    ]
+    return AllocationSnapshot(demand, old_holds, allocate(demand, stock_with_holds))
+
+
+async def _lock_inventory_union(
+    conn: psycopg.AsyncConnection,
+    keys: set[tuple[str, str]],
+) -> dict[tuple[str, str], tuple[int, int]]:
+    ordered = sorted(keys)
+    if not ordered:
+        raise RuntimeError("allocation must lock at least one inventory row")
+    cursor = await conn.execute(
+        """
+        SELECT b.sku_id, b.node_id, b.available, b.reserved
+        FROM inventory_balances AS b
+        WHERE (b.sku_id, b.node_id) IN (
+            SELECT * FROM unnest(%s::text[], %s::text[])
+        )
+        ORDER BY b.sku_id, b.node_id
+        FOR NO KEY UPDATE OF b
+        """,
+        ([sku_id for sku_id, _ in ordered], [node_id for _, node_id in ordered]),
+    )
+    rows = await cursor.fetchall()
+    actual = [(row[0], row[1]) for row in rows]
+    if actual != ordered:
+        raise RuntimeError("allocation plan references missing inventory balances")
+    return {
+        (sku_id, node_id): (available, reserved)
+        for sku_id, node_id, available, reserved in rows
+    }
+
+
+def _hold_map(
+    holds: Sequence[tuple[str, str, int]],
+) -> dict[tuple[str, str], int]:
+    return {(sku_id, node_id): quantity for sku_id, node_id, quantity in holds}
+
+
+async def _swap_reservation_holds(
+    conn: psycopg.AsyncConnection,
+    reservation_id: uuid.UUID,
+    old_holds: tuple[tuple[str, str, int], ...],
+    new_holds: tuple[Hold, ...],
+    locked_rows: dict[tuple[str, str], tuple[int, int]],
+) -> None:
+    old_quantities = _hold_map(old_holds)
+    new_quantities = {
+        (hold.sku_id, hold.node_id): hold.quantity
+        for hold in new_holds
+    }
+    union = sorted(old_quantities.keys() | new_quantities.keys())
+    for sku_id, node_id in union:
+        old_quantity = old_quantities.get((sku_id, node_id), 0)
+        new_quantity = new_quantities.get((sku_id, node_id), 0)
+        available, reserved = locked_rows[(sku_id, node_id)]
+        if reserved < old_quantity:
+            raise RuntimeError(
+                f"reserved stock does not back existing hold for {sku_id} at {node_id}"
+            )
+        if available + old_quantity < new_quantity:
+            raise StockChanged()
+        cursor = await conn.execute(
+            """
+            UPDATE inventory_balances
+            SET available = available + %s,
+                reserved = reserved - %s
+            WHERE sku_id = %s AND node_id = %s
+              AND reserved >= %s
+              AND available + %s >= %s
+            """,
+            (
+                old_quantity - new_quantity,
+                old_quantity - new_quantity,
+                sku_id,
+                node_id,
+                old_quantity,
+                old_quantity,
+                new_quantity,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise StockChanged()
+
+    await conn.execute(
+        "DELETE FROM reservation_holds WHERE reservation_id = %s",
+        (reservation_id,),
+    )
+    for hold in new_holds:
+        await conn.execute(
+            """
+            INSERT INTO reservation_holds
+                (reservation_id, sku_id, node_id, quantity)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (reservation_id, hold.sku_id, hold.node_id, hold.quantity),
+        )
+
+
+def _fallback_allocation_trace(
+    result: AllocationResult | None,
+    old_holds: Sequence[tuple[str, str, int]],
+) -> str:
+    existing_nodes = {node_id for _, node_id, _ in old_holds}
+    prior = {decision.node_id: decision.reason for decision in result.trace} if result else {}
+    node_ids = sorted(existing_nodes | set(prior))
+    return _json_text(
+        {
+            "search_expansions": result.search_expansions if result else 0,
+            "search_capped": result.search_capped if result else False,
+            "reallocation": "existing_holds_retained_after_two_contested_plans",
+            "nodes": [
+                {
+                    "node_id": node_id,
+                    "chosen": node_id in existing_nodes,
+                    "reason": (
+                        "existing_hold_retained_after_contention"
+                        if node_id in existing_nodes
+                        else f"rejected_after_contention:{prior[node_id]}"
+                    ),
+                }
+                for node_id in node_ids
+            ],
+        }
+    )
+
+
+async def _finalize_paid_order_tx(
+    conn: psycopg.AsyncConnection,
+    start: CheckoutStart,
+    key: str,
+    snapshot: AllocationSnapshot | None,
+    *,
+    store_response: bool = True,
+    order_statuses: tuple[str, ...] = ("PENDING",),
+) -> None:
+    state = await _lock_work_rows(
+        conn,
+        start,
+        key,
+        order_statuses=order_statuses,
+    )
+    if state != "PAYMENT_SUCCEEDED":
+        raise LeaseLost()
+    if await _lock_payment(conn, start.order_id) != "CHARGED":
+        raise LeaseLost()
+
+    cursor = await conn.execute(
+        "SELECT sku_id, node_id, quantity FROM reservation_holds "
+        "WHERE reservation_id = %s ORDER BY sku_id, node_id",
+        (start.reservation_id,),
+    )
+    old_holds = tuple(await cursor.fetchall())
+    if not old_holds:
+        raise RuntimeError("checkout reservation has no holds")
+
+    if snapshot is None:
+        locked_rows = await _lock_inventory_union(
+            conn,
+            {(sku_id, node_id) for sku_id, node_id, _ in old_holds},
+        )
+        for sku_id, node_id, quantity in old_holds:
+            if locked_rows[(sku_id, node_id)][1] < quantity:
+                raise RuntimeError(
+                    f"reserved stock does not back existing hold for {sku_id} at {node_id}"
+                )
+        final_holds = old_holds
+        allocation_trace = _fallback_allocation_trace(None, old_holds)
+    else:
+        if old_holds != snapshot.old_holds or snapshot.result is None:
+            raise StockChanged()
+        if snapshot.result.plan is None:
+            raise StockChanged()
+        new_holds = snapshot.result.plan
+        new_keys = {(hold.sku_id, hold.node_id) for hold in new_holds}
+        old_keys = {(sku_id, node_id) for sku_id, node_id, _ in old_holds}
+        locked_rows = await _lock_inventory_union(conn, old_keys | new_keys)
+        old_quantities = _hold_map(old_holds)
+        for hold in new_holds:
+            available, reserved = locked_rows[(hold.sku_id, hold.node_id)]
+            old_quantity = old_quantities.get((hold.sku_id, hold.node_id), 0)
+            if reserved < old_quantity:
+                raise RuntimeError(
+                    "reserved stock does not back existing hold for "
+                    f"{hold.sku_id} at {hold.node_id}"
+                )
+            if available + old_quantity < hold.quantity:
+                raise StockChanged()
+        await _swap_reservation_holds(
+            conn,
+            start.reservation_id,
+            old_holds,
+            new_holds,
+            locked_rows,
+        )
+        final_holds = tuple(
+            (hold.sku_id, hold.node_id, hold.quantity)
+            for hold in new_holds
+        )
+        allocation_trace = snapshot.result.trace_json
+
+    await _change_reserved_stock(conn, list(final_holds), "confirm", start.order_id)
+    await conn.execute(
+        "INSERT INTO allocation_explanations (order_id, trace) VALUES (%s, %s)",
+        (start.order_id, allocation_trace),
+    )
+    await _update_reservation_status(conn, start.reservation_id, "CONFIRMED")
+    await _update_order_status(
+        conn,
+        start.order_id,
+        "CONFIRMED",
+        expected_statuses=order_statuses,
+    )
+    await _update_saga(
+        conn,
+        start,
+        "PAYMENT_SUCCEEDED",
+        "COMPLETED",
+        release_lease=True,
+    )
+    if store_response:
+        await _store_response(
+            conn,
+            key,
+            start.order_id,
+            201,
+            _order_response(start, "CONFIRMED"),
+        )
+
+
 def _order_response(
     start: CheckoutStart,
     status: str,
@@ -846,31 +1171,34 @@ async def _finalize_payment_success(
 ) -> Response:
     response_body = _order_response(start, "CONFIRMED")
 
-    async def operation(conn: psycopg.AsyncConnection) -> Response:
-        async with conn.transaction():
-            await _lock_work_rows(conn, start, key)
-            if await _lock_payment(conn, start.order_id) != "CHARGED":
-                raise LeaseLost()
-            holds = await _lock_holds_and_inventory(conn, start.reservation_id)
-            await _change_reserved_stock(conn, holds, "confirm", start.order_id)
-            await conn.execute(
-                "INSERT INTO allocation_explanations (order_id, trace) "
-                "VALUES (%s, 'Finalized existing reservation holds.')",
-                (start.order_id,),
-            )
-            await _update_reservation_status(conn, start.reservation_id, "CONFIRMED")
-            await _update_order_status(conn, start.order_id, "CONFIRMED")
-            await _update_saga(
-                conn,
-                start,
-                "PAYMENT_SUCCEEDED",
-                "COMPLETED",
-                release_lease=True,
-            )
-            await _store_response(conn, key, start.order_id, 201, response_body)
-        return _response(response_body, 201)
+    async def read_snapshot() -> AllocationSnapshot:
+        async with pool.connection() as conn:
+            async with conn.transaction():
+                return await _read_allocation_snapshot(conn, start)
 
-    return await _run_transaction(pool, operation)
+    for attempt in range(2):
+        snapshot = await read_snapshot()
+
+        async def operation(conn: psycopg.AsyncConnection) -> None:
+            async with conn.transaction():
+                await _finalize_paid_order_tx(conn, start, key, snapshot)
+
+        try:
+            await _run_transaction(pool, operation)
+            return _response(response_body, 201)
+        except StockChanged:
+            logger.info(
+                "checkout allocation changed before finalization order_id=%s attempt=%s",
+                start.order_id,
+                attempt + 1,
+            )
+
+    async def fallback(conn: psycopg.AsyncConnection) -> None:
+        async with conn.transaction():
+            await _finalize_paid_order_tx(conn, start, key, None)
+
+    await _run_transaction(pool, fallback)
+    return _response(response_body, 201)
 
 
 async def _make_payment(
@@ -911,10 +1239,11 @@ async def _make_payment(
 async def _plan_direct_checkout(
     pool: AsyncConnectionPool,
     demand: dict[str, int],
+    customer_location: dict[str, Any] | None,
 ) -> tuple[Hold, ...] | None:
     async with pool.connection() as conn:
         async with conn.transaction():
-            rows = await _read_stock(conn, sorted(demand))
+            rows = await _read_stock(conn, sorted(demand), customer_location)
     return plan_reservation(demand, rows)
 
 
@@ -939,7 +1268,11 @@ async def checkout(
 
     initial_plan = None
     if isinstance(body, DirectCheckout):
-        initial_plan = await _plan_direct_checkout(pool, _demand(body.items))
+        initial_plan = await _plan_direct_checkout(
+            pool,
+            _demand(body.items),
+            body.customer_location,
+        )
 
     started = await _start_checkout(
         pool,
@@ -987,3 +1320,29 @@ async def get_order(order_id: uuid.UUID, request: Request) -> dict[str, Any]:
         "status": order[3],
         "items": items,
     }
+
+
+@router.get("/orders/{order_id}/allocation-explanation")
+async def get_allocation_explanation(
+    order_id: uuid.UUID,
+    request: Request,
+) -> dict[str, str]:
+    async with request.app.state.request_pool.connection() as conn:
+        cursor = await conn.execute(
+            """
+            SELECT o.id, e.trace
+            FROM orders AS o
+            LEFT JOIN allocation_explanations AS e ON e.order_id = o.id
+            WHERE o.id = %s
+            """,
+            (order_id,),
+        )
+        row = await cursor.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if row[1] is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Allocation explanation not found",
+        )
+    return {"order_id": str(row[0]), "trace": row[1]}

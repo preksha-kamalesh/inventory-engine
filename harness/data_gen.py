@@ -88,19 +88,29 @@ def generate_dataset() -> tuple[list[dict[str, Any]], list[dict[str, Any]], list
 
 def seed_database(
     database_url: str,
+    nodes: list[dict[str, Any]],
     skus: list[dict[str, Any]],
     inventory: list[tuple],
 ) -> None:
     with psycopg.connect(database_url) as conn:
         with conn.transaction():
             existing = conn.execute(
-                "SELECT EXISTS (SELECT 1 FROM inventory_balances)"
+                "SELECT EXISTS (SELECT 1 FROM inventory_balances) "
+                "OR EXISTS (SELECT 1 FROM fulfillment_nodes)"
             ).fetchone()[0]
             if existing:
                 raise RuntimeError(
-                    "inventory_balances is not empty; refusing to overwrite live stock"
+                    "inventory or fulfillment nodes are not empty; refusing to overwrite seed data"
                 )
             with conn.cursor() as cursor:
+                cursor.executemany(
+                    "INSERT INTO fulfillment_nodes (node_id, latitude, longitude) "
+                    "VALUES (%s, %s, %s)",
+                    [
+                        (node["node_id"], node["latitude"], node["longitude"])
+                        for node in nodes
+                    ],
+                )
                 cursor.executemany(
                     "INSERT INTO sku_prices (sku_id, price_cents) VALUES (%s, %s)",
                     [(sku["sku_id"], sku["price_cents"]) for sku in skus],
@@ -125,7 +135,7 @@ def main() -> int:
 
     nodes, skus, inventory = generate_dataset()
     if not args.no_database:
-        seed_database(args.database_url, skus, inventory)
+        seed_database(args.database_url, nodes, skus, inventory)
     manifest = {
         "seed": SEED,
         "nodes": nodes,

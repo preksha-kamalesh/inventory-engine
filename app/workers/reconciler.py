@@ -9,13 +9,17 @@ import httpx
 import psycopg
 
 from app.api.checkout import (
+    AllocationSnapshot,
     CheckoutStart,
     LeaseLost,
+    StockChanged,
     _change_reserved_stock,
+    _finalize_paid_order_tx,
     _lock_holds_and_inventory,
     _lock_payment,
     _lock_work_rows,
     _order_response,
+    _read_allocation_snapshot,
     _update_order_status,
     _update_reservation_status,
     _update_saga,
@@ -297,43 +301,56 @@ async def _finalize_provider_charge(
     claim: SagaClaim,
 ) -> None:
     start = claim.checkout_start()
-    response_body = _order_response(start, "CONFIRMED")
 
-    async def operation(conn: psycopg.AsyncConnection) -> None:
-        state = await _lock_work_rows(
+    async def read_snapshot(conn: psycopg.AsyncConnection) -> AllocationSnapshot:
+        return await _read_allocation_snapshot(conn, start)
+
+    for attempt in range(2):
+        snapshot = await _transaction(settings, read_snapshot)
+
+        async def operation(conn: psycopg.AsyncConnection) -> None:
+            await _finalize_paid_order_tx(
+                conn,
+                start,
+                claim.idempotency_key,
+                snapshot,
+                store_response=False,
+                order_statuses=("PENDING", "PAYMENT_UNKNOWN"),
+            )
+            await _complete_key_if_in_progress(
+                conn,
+                claim,
+                201,
+                _order_response(start, "CONFIRMED"),
+            )
+
+        try:
+            await _transaction(settings, operation)
+            return
+        except StockChanged:
+            logger.info(
+                "reconciler allocation changed before finalization order_id=%s attempt=%s",
+                claim.order_id,
+                attempt + 1,
+            )
+
+    async def fallback(conn: psycopg.AsyncConnection) -> None:
+        await _finalize_paid_order_tx(
             conn,
             start,
             claim.idempotency_key,
+            None,
+            store_response=False,
             order_statuses=("PENDING", "PAYMENT_UNKNOWN"),
         )
-        if state != "PAYMENT_SUCCEEDED":
-            raise LeaseLost()
-        if await _lock_payment(conn, claim.order_id) != "CHARGED":
-            raise LeaseLost()
-        holds = await _lock_holds_and_inventory(conn, claim.reservation_id)
-        await _change_reserved_stock(conn, holds, "confirm", claim.order_id)
-        await conn.execute(
-            "INSERT INTO allocation_explanations (order_id, trace) "
-            "VALUES (%s, 'Finalized existing reservation holds.')",
-            (claim.order_id,),
-        )
-        await _update_reservation_status(conn, claim.reservation_id, "CONFIRMED")
-        await _update_order_status(
+        await _complete_key_if_in_progress(
             conn,
-            claim.order_id,
-            "CONFIRMED",
-            expected_statuses=("PENDING", "PAYMENT_UNKNOWN"),
+            claim,
+            201,
+            _order_response(start, "CONFIRMED"),
         )
-        await _update_saga(
-            conn,
-            start,
-            "PAYMENT_SUCCEEDED",
-            "COMPLETED",
-            release_lease=True,
-        )
-        await _complete_key_if_in_progress(conn, claim, 201, response_body)
 
-    await _transaction(settings, operation)
+    await _transaction(settings, fallback)
 
 
 async def _release_unpaid_order(
