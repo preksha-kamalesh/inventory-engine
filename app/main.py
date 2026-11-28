@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from app.api.reservations import router as reservation_router
 from app.config import Settings, load_settings
 from app.db.pool import create_health_pool, create_request_pool
 
@@ -77,6 +78,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             logger.info("replica pools closed")
 
     fastapi_app = FastAPI(title="Inventory Engine", lifespan=lifespan)
+    fastapi_app.include_router(reservation_router)
 
     @fastapi_app.get("/healthz")
     async def healthz(request: Request) -> JSONResponse:
