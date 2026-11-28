@@ -109,6 +109,7 @@ async def _claim_due_saga(
             ORDER BY COALESCE(s.next_retry_at, s.lease_until, s.updated_at),
                      s.order_id
             LIMIT 1
+            FOR NO KEY UPDATE OF ik SKIP LOCKED
             """,
             (order_id, order_id),
         )
@@ -116,19 +117,6 @@ async def _claim_due_saga(
         if candidate is None:
             return None
         key, reservation_id, candidate_order_id, provider_key, amount_cents = candidate
-
-        cursor = await conn.execute(
-            """
-            SELECT status, resource_id
-            FROM idempotency_keys
-            WHERE scope = 'checkout' AND key = %s
-            FOR NO KEY UPDATE SKIP LOCKED
-            """,
-            (key,),
-        )
-        idempotency = await cursor.fetchone()
-        if idempotency is None or idempotency[1] != candidate_order_id:
-            return None
 
         cursor = await conn.execute(
             """

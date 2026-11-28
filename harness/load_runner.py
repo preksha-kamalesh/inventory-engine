@@ -172,6 +172,24 @@ async def _post(
                     "Idempotency-Key": key,
                 },
             )
+            if (
+                response.status_code == 502
+                and b"<h1>502 Bad Gateway</h1>" in response.content
+            ):
+                errors.append(
+                    {
+                        "type": "Gateway502",
+                        "message": "HAProxy received an incomplete backend response",
+                        "attempt": str(attempt),
+                    }
+                )
+                if attempt <= retries:
+                    print(
+                        f"GATEWAY_502_RETRY key={key} attempt={attempt}",
+                        file=sys.stderr,
+                    )
+                    await asyncio.sleep(min(0.05 * attempt, 0.5))
+                    continue
             return RequestRecord(
                 kind=kind,
                 path=path,
@@ -429,6 +447,12 @@ async def run(args: argparse.Namespace) -> int:
         for error in record.transport_errors
         if error["type"] == "PoolTimeout"
     )
+    gateway_502_retries = sum(
+        1
+        for record in records
+        for error in record.transport_errors
+        if error["type"] == "Gateway502"
+    )
     server_pool_timeout_responses = sum(
         1
         for record in records
@@ -468,6 +492,7 @@ async def run(args: argparse.Namespace) -> int:
         "deadlocks_during_workload": deadlocks_after_workload - initial_deadlocks,
         "deadlocks_during_replay": final_deadlocks - deadlocks_after_workload,
         "client_pool_timeouts": pool_timeouts,
+        "gateway_502_retries": gateway_502_retries,
         "server_pool_timeout_responses": server_pool_timeout_responses,
         "results_file": str(output_path),
     }

@@ -10,7 +10,7 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from app.api.checkout import router as checkout_router
+from app.api.checkout import router as checkout_router, validate_test_fault_point
 from app.api.reservations import router as reservation_router
 from app.config import Settings, load_settings
 from app.db.pool import create_health_pool, create_request_pool
@@ -58,6 +58,7 @@ logger = logging.getLogger(__name__)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
+    validate_test_fault_point()
     cfg = settings or load_settings()
 
     @asynccontextmanager

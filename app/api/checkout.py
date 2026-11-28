@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import random
 import uuid
 from collections import Counter
@@ -35,7 +36,43 @@ LOCK_RETRIES = 3
 IDEMPOTENCY_POLL_INTERVAL_S = 0.1
 IDEMPOTENCY_POLL_ATTEMPTS = 200
 SAGA_LEASE_S = 10
+TEST_FAULT_POINT_ENV = "CHECKOUT_TEST_FAULT_POINT"
+TEST_FAULT_POINTS = frozenset(
+    {
+        "after_tx1",
+        "during_payment_call",
+        "after_tx2",
+        "inside_tx3_before_commit",
+    }
+)
 T = TypeVar("T")
+
+
+def validate_test_fault_point() -> None:
+    configured = os.environ.get(TEST_FAULT_POINT_ENV)
+    if configured and configured not in TEST_FAULT_POINTS:
+        raise ValueError(
+            f"{TEST_FAULT_POINT_ENV} must be one of "
+            f"{', '.join(sorted(TEST_FAULT_POINTS))}"
+        )
+
+
+def _exit_at_test_fault(point: str) -> None:
+    if os.environ.get(TEST_FAULT_POINT_ENV) == point:
+        os._exit(137)
+
+
+async def _exit_during_test_payment_call(
+    payment_client: httpx.AsyncClient,
+    provider_key: str,
+) -> None:
+    while True:
+        response = await payment_client.get(f"/charges/{provider_key}")
+        if response.status_code == 200:
+            status = response.json().get("status")
+            if status not in {"NOT_FOUND", "PENDING"}:
+                os._exit(137)
+        await asyncio.sleep(0.01)
 
 
 class ExistingReservationCheckout(BaseModel):
@@ -1055,6 +1092,7 @@ async def _finalize_paid_order_tx(
             201,
             _order_response(start, "CONFIRMED"),
         )
+    _exit_at_test_fault("inside_tx3_before_commit")
 
 
 def _order_response(
@@ -1208,15 +1246,25 @@ async def _make_payment(
     key: str,
 ) -> Response:
     payment_client: httpx.AsyncClient = request.app.state.payment_client
+    payment_monitor: asyncio.Task[None] | None = None
+    provider_key = f"pay:{start.order_id}"
+    if os.environ.get(TEST_FAULT_POINT_ENV) == "during_payment_call":
+        payment_monitor = asyncio.create_task(
+            _exit_during_test_payment_call(payment_client, provider_key)
+        )
     try:
         payment_response = await payment_client.post(
             "/charges",
-            headers={"Idempotency-Key": f"pay:{start.order_id}"},
+            headers={"Idempotency-Key": provider_key},
             json={"amount_cents": start.amount_cents},
         )
+        _exit_at_test_fault("during_payment_call")
     except httpx.TransportError:
         logger.exception("payment transport failed order_id=%s", start.order_id)
         return await _record_payment_unknown(pool, start, key)
+    finally:
+        if payment_monitor is not None:
+            payment_monitor.cancel()
 
     if payment_response.status_code >= 500:
         return await _record_payment_unknown(pool, start, key)
@@ -1232,6 +1280,7 @@ async def _make_payment(
         return await _record_payment_decline(pool, start, key)
     if payment_response.status_code == 200 and result.get("status") == "CHARGED":
         await _record_payment_success(pool, start, key)
+        _exit_at_test_fault("after_tx2")
         return await _finalize_payment_success(pool, start, key)
     raise HTTPException(status_code=502, detail="Payment provider returned an unsupported result")
 
@@ -1286,6 +1335,7 @@ async def checkout(
         return started
     if started is None:
         return await _poll_checkout_response(pool, idempotency_key, request_hash)
+    _exit_at_test_fault("after_tx1")
     try:
         return await _make_payment(request, pool, started, idempotency_key)
     except LeaseLost:

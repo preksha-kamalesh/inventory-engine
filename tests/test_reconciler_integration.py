@@ -9,6 +9,7 @@ import httpx
 import psycopg
 import pytest
 
+from harness.invariant_checker import check_invariants
 from app.config import load_settings
 from app.workers import reconciler
 from app.workers.reconciler import reconcile_due_sagas_once
@@ -186,6 +187,36 @@ async def _state(fixture: SagaFixture) -> dict[str, Any]:
         "lease_owner": row[11],
         "allocations": row[12],
     }
+
+
+async def _assert_invariants(fixtures: list[SagaFixture]) -> None:
+    async with httpx.AsyncClient(base_url=_payment_url()) as client:
+        response = await client.get("/admin/ledger")
+    assert response.status_code == 200
+    with psycopg.connect(_database_url()) as conn:
+        results = check_invariants(
+            conn,
+            response.json(),
+            drained=True,
+            payment_order_ids=[fixture.order_id for fixture in fixtures],
+        )
+    assert all(result.passed for result in results), results
+
+
+async def _require_compose_replicas_stopped() -> None:
+    for variable in ("APP_1_URL", "APP_2_URL"):
+        base_url = os.environ.get(variable)
+        if not base_url:
+            continue
+        async with httpx.AsyncClient(base_url=base_url, timeout=1) as client:
+            try:
+                response = await client.get("/healthz")
+            except httpx.RequestError:
+                continue
+        if response.status_code == 200:
+            pytest.skip(
+                "stop both Compose app replicas to isolate this reconciler claim test"
+            )
 
 
 async def _set_due(fixture: SagaFixture) -> None:
@@ -569,6 +600,50 @@ async def test_two_reconcilers_finalize_a_saga_only_once() -> None:
     finally:
         await _set_payment_mode("default")
         await _cleanup(fixture)
+
+
+@pytest.mark.asyncio
+async def test_reconciler_skips_locked_candidate_to_claim_next_due_saga() -> None:
+    await _require_compose_replicas_stopped()
+    first = await _seed_unknown_saga("timeout_charged")
+    second = await _seed_unknown_saga("timeout_charged")
+    fixtures = [first, second]
+
+    try:
+        async with await psycopg.AsyncConnection.connect(_database_url()) as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "UPDATE sagas SET next_retry_at = clock_timestamp() - interval '2 seconds' "
+                    "WHERE order_id = %s",
+                    (first.order_id,),
+                )
+                await conn.execute(
+                    "UPDATE sagas SET next_retry_at = clock_timestamp() - interval '1 second' "
+                    "WHERE order_id = %s",
+                    (second.order_id,),
+                )
+
+        async with await psycopg.AsyncConnection.connect(_database_url()) as locker:
+            async with locker.transaction():
+                await locker.execute(
+                    "SELECT key FROM idempotency_keys "
+                    "WHERE scope = 'checkout' AND key = %s FOR UPDATE",
+                    (first.key,),
+                )
+                assert await reconcile_due_sagas_once(
+                    load_settings(),
+                    batch_size=1,
+                ) == 1
+                assert (await _state(second))["order"] == "CONFIRMED"
+
+        assert (await _state(first))["order"] == "PAYMENT_UNKNOWN"
+        assert await reconcile_due_sagas_once(load_settings(), batch_size=1) == 1
+        assert (await _state(first))["order"] == "CONFIRMED"
+        await _assert_invariants(fixtures)
+    finally:
+        await _set_payment_mode("default")
+        for fixture in fixtures:
+            await _cleanup(fixture)
 
 
 @pytest.mark.asyncio

@@ -52,6 +52,7 @@ class ChargeRequest(BaseModel):
 class ConfigRequest(BaseModel):
     mode: str = "default"
     late_charge_delay_s: float = Field(default=1.0, ge=0, le=60)
+    response_delay_s: float = Field(default=0.0, ge=0, le=60)
 
 
 class PaymentState:
@@ -60,6 +61,7 @@ class PaymentState:
         self.late_tasks: dict[str, asyncio.Task[None]] = {}
         self.mode = "default"
         self.late_charge_delay_s = 1.0
+        self.response_delay_s = 0.0
         self.random = random.Random()
 
     def choose_default_outcome(self) -> str:
@@ -159,6 +161,7 @@ def create_app(database_url: str | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="Idempotency-Key is required")
 
         schedule_late_charge = False
+        response_delay_s = 0.0
         async with pool.connection(timeout=30) as conn:
             async with conn.transaction():
                 row = await select_charge(conn, idempotency_key, for_update=True)
@@ -173,6 +176,7 @@ def create_app(database_url: str | None = None) -> FastAPI:
                             else state.mode
                         )
                         late_delay_s = state.late_charge_delay_s
+                        response_delay_s = state.response_delay_s
                         if outcome == "unreachable":
                             raise HTTPException(
                                 status_code=503,
@@ -251,6 +255,8 @@ def create_app(database_url: str | None = None) -> FastAPI:
             state.late_tasks[idempotency_key] = asyncio.create_task(
                 late_charge(idempotency_key, late_delay_s)
             )
+        if response_delay_s:
+            await asyncio.sleep(response_delay_s)
         return JSONResponse(
             content=charge.response_body,
             status_code=charge.response_code,
@@ -345,9 +351,11 @@ def create_app(database_url: str | None = None) -> FastAPI:
         async with state.lock:
             state.mode = body.mode
             state.late_charge_delay_s = body.late_charge_delay_s
+            state.response_delay_s = body.response_delay_s
         return {
             "mode": body.mode,
             "late_charge_delay_s": body.late_charge_delay_s,
+            "response_delay_s": body.response_delay_s,
         }
 
     return app
