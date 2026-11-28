@@ -18,6 +18,44 @@ services:
       retries: 15
       start_period: 5s
 
+  mock-payment:
+    build: .
+    image: inventory-engine-app:latest
+    command: ["uvicorn", "harness.mock_payment.main:app", "--host", "0.0.0.0", "--port", "8001"]
+    ports:
+      - "8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/admin/ledger', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  data-gen:
+    build: .
+    image: inventory-engine-app:latest
+    profiles: ["harness"]
+    command: ["python", "harness/data_gen.py"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-inventory}:${POSTGRES_PASSWORD:-inventory}@postgres:5432/${POSTGRES_DB:-inventory}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  invariant-checker:
+    build: .
+    image: inventory-engine-app:latest
+    profiles: ["harness"]
+    entrypoint: ["python", "harness/invariant_checker.py"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-inventory}:${POSTGRES_PASSWORD:-inventory}@postgres:5432/${POSTGRES_DB:-inventory}
+      PAYMENT_URL: http://mock-payment:8001
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mock-payment:
+        condition: service_healthy
+
   app-1:
     build: .
     image: inventory-engine-app:latest
