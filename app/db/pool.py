@@ -42,6 +42,7 @@ def create_request_pool(settings: Settings) -> AsyncConnectionPool:
         max_size=settings.db_pool_max_size,
         timeout=settings.db_pool_timeout_s,
         configure=_configure,
+        check=AsyncConnectionPool.check_connection,
         open=False,
     )
 

@@ -370,6 +370,52 @@ async def test_healthz_does_not_wait_on_request_pool() -> None:
 
 
 @pytest.mark.asyncio
+async def test_request_pool_recovers_after_stale_connections_are_dropped() -> None:
+    app_1 = create_app(
+        replace(
+            load_settings(),
+            replica_id="pool-recovery-1",
+            db_pool_min_size=1,
+            db_pool_max_size=2,
+            db_pool_timeout_s=5.0,
+        )
+    )
+    app_2 = create_app(
+        replace(
+            load_settings(),
+            replica_id="pool-recovery-2",
+            db_pool_min_size=1,
+            db_pool_max_size=2,
+            db_pool_timeout_s=5.0,
+        )
+    )
+    async with app_1.router.lifespan_context(app_1), app_2.router.lifespan_context(app_2):
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app_1),
+                base_url="http://app-1",
+            ) as c1,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app_2),
+                base_url="http://app-2",
+            ) as c2,
+        ):
+            assert (await c1.get("/inventory")).status_code == 200
+            assert (await c2.get("/inventory")).status_code == 200
+
+            async with await psycopg.AsyncConnection.connect(_database_url()) as admin:
+                await admin.execute(
+                    "SELECT pg_terminate_backend(pid) "
+                    "FROM pg_stat_activity "
+                    "WHERE datname = current_database() AND pid <> pg_backend_pid()"
+                )
+
+            for client in (c1, c2):
+                resp = await client.get("/inventory")
+                assert resp.status_code == 200
+
+
+@pytest.mark.asyncio
 async def test_live_replicas_and_haproxy_healthz() -> None:
     app_url = os.environ.get("APP_URL")
     app_1_url = os.environ.get("APP_1_URL")
