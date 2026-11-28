@@ -6,9 +6,11 @@ import logging
 import sys
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from app.api.checkout import router as checkout_router
 from app.api.reservations import router as reservation_router
 from app.config import Settings, load_settings
 from app.db.pool import create_health_pool, create_request_pool
@@ -71,6 +73,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         fastapi_app.state.settings = cfg
         fastapi_app.state.request_pool = request_pool
         fastapi_app.state.health_pool = health_pool
+        payment_client = httpx.AsyncClient(
+            base_url=cfg.payment_url,
+            timeout=3.0,
+            limits=httpx.Limits(max_connections=1000),
+        )
+        fastapi_app.state.payment_client = payment_client
         sweeper_stop = asyncio.Event()
         sweeper_task = asyncio.create_task(
             run_sweeper(cfg, sweeper_stop),
@@ -82,12 +90,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             sweeper_stop.set()
             await sweeper_task
+            await payment_client.aclose()
             await health_pool.close()
             await request_pool.close()
             logger.info("replica pools closed")
 
     fastapi_app = FastAPI(title="Inventory Engine", lifespan=lifespan)
     fastapi_app.include_router(reservation_router)
+    fastapi_app.include_router(checkout_router)
 
     @fastapi_app.get("/healthz")
     async def healthz(request: Request) -> JSONResponse:

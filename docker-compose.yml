@@ -63,6 +63,7 @@ services:
     environment:
       REPLICA_ID: app-1
       DATABASE_URL: postgresql://${POSTGRES_USER:-inventory}:${POSTGRES_PASSWORD:-inventory}@postgres:5432/${POSTGRES_DB:-inventory}
+      PAYMENT_URL: http://mock-payment:8001
       DB_POOL_MIN_SIZE: "2"
       DB_POOL_MAX_SIZE: "15"
       DB_POOL_TIMEOUT_S: "30.0"
@@ -74,6 +75,8 @@ services:
       LOG_LEVEL: INFO
     depends_on:
       postgres:
+        condition: service_healthy
+      mock-payment:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)\""]
@@ -93,6 +96,7 @@ services:
     environment:
       REPLICA_ID: app-2
       DATABASE_URL: postgresql://${POSTGRES_USER:-inventory}:${POSTGRES_PASSWORD:-inventory}@postgres:5432/${POSTGRES_DB:-inventory}
+      PAYMENT_URL: http://mock-payment:8001
       DB_POOL_MIN_SIZE: "2"
       DB_POOL_MAX_SIZE: "15"
       DB_POOL_TIMEOUT_S: "30.0"
@@ -104,6 +108,8 @@ services:
       LOG_LEVEL: INFO
     depends_on:
       postgres:
+        condition: service_healthy
+      mock-payment:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)\""]
@@ -140,6 +146,7 @@ services:
     environment:
       REPLICA_ID: test-runner
       DATABASE_URL: postgresql://${POSTGRES_USER:-inventory}:${POSTGRES_PASSWORD:-inventory}@postgres:5432/${POSTGRES_DB:-inventory}
+      PAYMENT_URL: http://mock-payment:8001
       APP_URL: http://haproxy:8080
       APP_1_URL: http://app-1:8000
       APP_2_URL: http://app-2:8000
@@ -156,6 +163,8 @@ services:
         condition: service_healthy
       haproxy:
         condition: service_started
+      mock-payment:
+        condition: service_healthy
 
 volumes:
   pgdata:

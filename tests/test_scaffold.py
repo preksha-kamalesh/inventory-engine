@@ -52,6 +52,7 @@ def test_reservation_ttl_setting_defaults_and_reads_environment(monkeypatch) -> 
 @pytest.mark.asyncio
 async def test_schema_tables_and_indexes_exist() -> None:
     expected_tables = {
+        "sku_prices",
         "inventory_balances",
         "reservations",
         "reservation_holds",

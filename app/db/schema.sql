@@ -1,5 +1,10 @@
 -- Aptos P1: Omnichannel Inventory Reservation and Allocation Schema
 
+CREATE TABLE sku_prices (
+    sku_id      TEXT NOT NULL PRIMARY KEY,
+    price_cents INT  NOT NULL CHECK (price_cents > 0)
+);
+
 CREATE TABLE inventory_balances (
     sku_id            TEXT NOT NULL,
     node_id           TEXT NOT NULL,

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 @dataclass(frozen=True)
 class Settings:
     database_url: str
+    payment_url: str
     replica_id: str
     db_pool_min_size: int
     db_pool_max_size: int
@@ -25,6 +26,7 @@ def load_settings() -> Settings:
             "DATABASE_URL",
             "postgresql://inventory:inventory@localhost:5432/inventory",
         ),
+        payment_url=os.environ.get("PAYMENT_URL", "http://localhost:8001"),
         replica_id=os.environ.get("REPLICA_ID") or socket.gethostname(),
         db_pool_min_size=int(os.environ.get("DB_POOL_MIN_SIZE", "2")),
         db_pool_max_size=int(os.environ.get("DB_POOL_MAX_SIZE", "15")),

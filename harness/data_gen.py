@@ -86,7 +86,11 @@ def generate_dataset() -> tuple[list[dict[str, Any]], list[dict[str, Any]], list
     return nodes, skus, inventory
 
 
-def seed_database(database_url: str, inventory: list[tuple]) -> None:
+def seed_database(
+    database_url: str,
+    skus: list[dict[str, Any]],
+    inventory: list[tuple],
+) -> None:
     with psycopg.connect(database_url) as conn:
         with conn.transaction():
             existing = conn.execute(
@@ -96,6 +100,10 @@ def seed_database(database_url: str, inventory: list[tuple]) -> None:
                 raise RuntimeError(
                     "inventory_balances is not empty; refusing to overwrite live stock"
                 )
+            conn.executemany(
+                "INSERT INTO sku_prices (sku_id, price_cents) VALUES (%s, %s)",
+                [(sku["sku_id"], sku["price_cents"]) for sku in skus],
+            )
             conn.executemany(
                 "INSERT INTO inventory_balances "
                 "(sku_id, node_id, physical_initial, safety_stock, available) "
@@ -116,7 +124,7 @@ def main() -> int:
 
     nodes, skus, inventory = generate_dataset()
     if not args.no_database:
-        seed_database(args.database_url, inventory)
+        seed_database(args.database_url, skus, inventory)
     manifest = {
         "seed": SEED,
         "nodes": nodes,
