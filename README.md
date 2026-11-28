@@ -3,6 +3,14 @@
 An omnichannel inventory reservation, payment saga, and fulfilment allocation service backed by PostgreSQL 17, FastAPI, and HAProxy 3.0. Designed for zero oversell without a global inventory lock, exact idempotent replay, crash recovery across two stateless application replicas, and bounded optimal fulfilment allocation.
 
 ---
+# Omnichannel Inventory Reservation & Allocation Engine
+
+**Candidate Name:** Preksha Kamalesh Babu
+**College Name:** PES University
+**College SRN:** PES2UG23CS902
+**Problem Statement:** P1 — Omnichannel Inventory Reservation and Allocation  
+
+---
 
 ## Repository
 
