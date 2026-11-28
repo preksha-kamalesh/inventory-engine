@@ -5,10 +5,10 @@ An omnichannel inventory reservation, payment saga, and fulfilment allocation se
 ---
 # Omnichannel Inventory Reservation & Allocation Engine
 
-**Candidate Name:** Preksha Kamalesh Babu
-**College Name:** PES University
-**College SRN:** PES2UG23CS902
-**Problem Statement:** P1 — Omnichannel Inventory Reservation and Allocation  
+- **Candidate Name:** Preksha Kamalesh Babu
+- **College Name:** PES University
+- **College SRN:** PES2UG23CS902
+- **Problem Statement:** P1 — Omnichannel Inventory Reservation and Allocation
 
 ---
 
